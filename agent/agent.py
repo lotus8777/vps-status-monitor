@@ -8,8 +8,10 @@ import json
 import os
 import platform
 import re
+import shutil
 import socket
 import ssl
+import subprocess
 import sys
 import threading
 import time
@@ -19,8 +21,28 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 
-AGENT_VERSION = "1.0.0"
+AGENT_VERSION = "1.1.0"
 DEFAULT_TARGETS = "CT=gd.189.cn:443,CU=www.10010.com:443,CM=www.10086.cn:443,CF=1.1.1.1:443"
+ROUTE_TARGETS = (
+    ("CT", "202.96.128.86"),
+    ("CU", "210.21.196.6"),
+    ("CM", "211.136.112.50"),
+)
+TRANSIT_ASN_MAP = {
+    "AS2914": "NTT",
+    "AS3356": "Lumen",
+    "AS174": "Cogent",
+    "AS1299": "Arelion",
+    "AS3257": "GTT",
+    "AS6939": "HE",
+    "AS3491": "PCCW",
+    "AS6453": "Tata",
+    "AS35916": "Multacom",
+    "AS36352": "ColoCrossing",
+    "AS13335": "Cloudflare",
+    "AS20473": "Vultr",
+    "AS25820": "IT7",
+}
 WHOLE_DISK_RE = re.compile(r"^(sd[a-z]+|vd[a-z]+|xvd[a-z]+|hd[a-z]+|nvme\d+n\d+)$")
 VIRTUAL_IFACE_PREFIXES = (
     "lo",
@@ -223,16 +245,20 @@ class GeoDetector:
     def _refresh(self) -> None:
         geo: dict[str, Any] = {}
         data = self._fetch_json(
-            "http://ip-api.com/json/?fields=status,country,countryCode,regionName,city,isp,query,lat,lon",
+            "http://ip-api.com/json/?fields=status,country,countryCode,regionName,city,isp,org,as,asname,query,lat,lon",
             timeout=5.0,
         )
         if isinstance(data, dict) and data.get("status") == "success":
+            raw_as = str(data.get("as") or "").strip()
+            asn = raw_as.split()[0] if raw_as else ""
             geo = {
                 "country": data.get("country", ""),
                 "country_code": str(data.get("countryCode", "")).upper(),
                 "region": data.get("regionName", ""),
                 "city": data.get("city", ""),
                 "isp": data.get("isp", ""),
+                "asn": asn,
+                "as_name": data.get("asname", "") or raw_as,
                 "lat": data.get("lat", 0.0),
                 "lon": data.get("lon", 0.0),
                 "public_ipv4": data.get("query", ""),
@@ -241,12 +267,15 @@ class GeoDetector:
             fallback = self._fetch_json("https://ipwho.is/", timeout=5.0)
             if isinstance(fallback, dict) and fallback.get("success"):
                 conn = fallback.get("connection") or {}
+                raw_asn = conn.get("asn")
                 geo = {
                     "country": fallback.get("country", ""),
                     "country_code": str(fallback.get("country_code", "")).upper(),
                     "region": fallback.get("region", ""),
                     "city": fallback.get("city", ""),
                     "isp": conn.get("isp", "") or conn.get("org", ""),
+                    "asn": f"AS{raw_asn}" if raw_asn else "",
+                    "as_name": conn.get("org", "") or conn.get("isp", ""),
                     "lat": fallback.get("latitude", 0.0),
                     "lon": fallback.get("longitude", 0.0),
                     "public_ipv4": fallback.get("ip", ""),
@@ -259,6 +288,129 @@ class GeoDetector:
         if geo:
             with self._lock:
                 self._geo = geo
+
+
+class RouteDetector:
+    """Detects China three-carrier return routes & upstream transit via mtr."""
+
+    def __init__(self, geo_detector: GeoDetector) -> None:
+        self._geo_detector = geo_detector
+        self._lock = threading.Lock()
+        self._route: dict[str, Any] = {}
+        self._stop = threading.Event()
+
+    def start(self) -> None:
+        t = threading.Thread(target=self._loop, daemon=True)
+        t.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def get(self) -> dict[str, Any]:
+        with self._lock:
+            return dict(self._route)
+
+    def _loop(self) -> None:
+        self._refresh()
+        while not self._stop.wait(6 * 3600):
+            self._refresh()
+
+    @staticmethod
+    def _run_mtr(host: str) -> list[tuple[str, str]]:
+        if not shutil.which("mtr"):
+            return []
+        try:
+            proc = subprocess.run(
+                ["mtr", "-n", "-z", "-c", "1", "-r", "-m", "18", host],
+                capture_output=True,
+                text=True,
+                timeout=18,
+                check=False,
+            )
+            hops: list[tuple[str, str]] = []
+            for line in proc.stdout.splitlines():
+                m = re.search(r"(AS\d+|AS\?\?\?)\s+(\d+\.\d+\.\d+\.\d+|\?\?\?)", line)
+                if m:
+                    hops.append((m.group(1), m.group(2)))
+            return hops
+        except Exception:
+            return []
+
+    @staticmethod
+    def _classify(carrier: str, hops: list[tuple[str, str]], transits: list[str]) -> str:
+        asns = {asn for asn, _ in hops if asn.startswith("AS")}
+        ips = [ip for _, ip in hops if ip != "???"]
+        has_59_43 = any(ip.startswith("59.43.") for ip in ips) or "AS4809" in asns
+        has_202_97 = any(ip.startswith("202.97.") for ip in ips) or "AS4134" in asns
+        has_9929 = "AS9929" in asns or any(ip.startswith(("218.105.", "210.51.")) for ip in ips)
+        has_cmin2 = "AS58807" in asns
+        has_4837 = "AS4837" in asns or "AS17623" in asns or "AS17621" in asns or any(ip.startswith("219.158.") for ip in ips)
+        has_cmi = "AS58453" in asns or "AS9808" in asns or any(ip.startswith(("223.120.", "221.183.")) for ip in ips)
+
+        if carrier == "CT":
+            if has_59_43 and not has_202_97:
+                return "CN2 GIA"
+            if has_59_43 and has_202_97:
+                return "CN2 GT"
+            if has_202_97 or has_4837:
+                return "电信 163" if has_202_97 else "联通 4837"
+        elif carrier == "CU":
+            if has_9929:
+                return "联通 9929"
+            if has_4837:
+                return "联通 4837"
+            if has_59_43:
+                return "CN2 GIA"
+        elif carrier == "CM":
+            if has_cmin2:
+                return "移动 CMIN2"
+            if has_cmi:
+                return "移动 CMI"
+            if has_59_43:
+                return "CN2 GIA"
+
+        if has_59_43:
+            return "CN2 GIA"
+        if has_9929:
+            return "联通 9929"
+        if has_cmin2:
+            return "移动 CMIN2"
+        if has_4837:
+            return "联通 4837"
+        if has_cmi:
+            return "移动 CMI"
+        if has_202_97:
+            return "电信 163"
+        return transits[0] if transits else "普通回程"
+
+    def _refresh(self) -> None:
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            futures = {name: pool.submit(self._run_mtr, ip) for name, ip in ROUTE_TARGETS}
+            hop_map = {name: fut.result() for name, fut in futures.items()}
+
+        transits: list[str] = []
+        for hops in hop_map.values():
+            for asn, _ in hops:
+                label = TRANSIT_ASN_MAP.get(asn)
+                if label and label not in transits:
+                    transits.append(label)
+
+        ct_line = self._classify("CT", hop_map["CT"], transits)
+        cu_line = self._classify("CU", hop_map["CU"], transits)
+        cm_line = self._classify("CM", hop_map["CM"], transits)
+        geo = self._geo_detector.get()
+
+        route_info = {
+            "ct": ct_line,
+            "cu": cu_line,
+            "cm": cm_line,
+            "transit": " / ".join(transits[:2]) if transits else str(geo.get("as_name") or geo.get("isp") or ""),
+            "asn": str(geo.get("asn") or ""),
+            "summary": f"{ct_line} · {cu_line} · {cm_line}",
+            "updated_at": round(time.time(), 1),
+        }
+        with self._lock:
+            self._route = route_info
 
 
 class LatencyProber:
@@ -451,6 +603,9 @@ def main() -> None:
     geo_detector = GeoDetector()
     geo_detector.start()
 
+    route_detector = RouteDetector(geo_detector)
+    route_detector.start()
+
     prober = LatencyProber(parse_targets(args.targets), args.probe_interval)
     prober.start()
 
@@ -468,6 +623,7 @@ def main() -> None:
                 "hostname": hostname,
                 "alias": alias,
                 "geo": geo_detector.get(),
+                "route": route_detector.get(),
                 "system": sys_info,
                 "metrics": collector.collect(),
                 "latency_ts": lat_ts,

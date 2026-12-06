@@ -1,7 +1,15 @@
 import React from 'react';
-import { ArrowDown, ArrowUp, Clock, Cpu, HardDrive, MemoryStick, Activity } from 'lucide-react';
+import { ArrowDown, ArrowUp, Clock, Cpu, HardDrive, MemoryStick, Activity, Route } from 'lucide-react';
 import { DisplaySettings, ServerNode } from '../types';
-import { formatBytes, formatSpeed, formatUptime, latencyTone, pct } from '../utils/format';
+import {
+  formatBytes,
+  formatExpiryCountdown,
+  formatSpeed,
+  formatUptime,
+  latencyTone,
+  pct,
+  routeBadgeTone,
+} from '../utils/format';
 import { t } from '../utils/i18n';
 import { CountryFlag, OsBadge } from './Flags';
 
@@ -35,6 +43,9 @@ export const ServerCard: React.FC<ServerCardProps> = ({ server, settings, onOpen
   const memPct = pct(m.mem_used, m.mem_total || server.system.mem_total);
   const diskPct = pct(m.disk_used, m.disk_total || server.system.disk_total);
   const cpuPct = m.cpu || 0;
+  const expiryInfo = formatExpiryCountdown(server.expiry, settings.lang);
+  const route = server.route || {};
+  const hasAutoRoute = Boolean(route.ct || route.cu || route.cm);
 
   return (
     <div
@@ -61,6 +72,11 @@ export const ServerCard: React.FC<ServerCardProps> = ({ server, settings, onOpen
           </div>
           <div className="flex items-center gap-1.5 mt-1.5 flex-wrap">
             <OsBadge osId={server.system.os_id} osName={server.system.os_name} />
+            {server.provider && (
+              <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-medium bg-indigo-500/15 text-indigo-300 border border-indigo-400/25">
+                {server.provider}
+              </span>
+            )}
             <span className="text-[11px] font-mono-num text-[var(--text-muted)]">
               {server.system.arch || 'amd64'} · {server.alias || server.hostname}
             </span>
@@ -156,6 +172,50 @@ export const ServerCard: React.FC<ServerCardProps> = ({ server, settings, onOpen
         </div>
       </div>
 
+      {/* Route & ASN Info Strip */}
+      {(server.custom_route || hasAutoRoute || server.geo.asn) && (
+        <div className="rounded-xl px-2.5 py-2 bg-[var(--bg-canvas)]/40 border border-[var(--border-subtle)] text-[10px] space-y-1.5">
+          <div className="flex items-center justify-between gap-2 text-[var(--text-muted)]">
+            <span className="inline-flex items-center gap-1">
+              <Route className="w-3 h-3 text-cyan-400" />
+              {tr.routeInfo}
+            </span>
+            <span className="font-mono-num truncate max-w-[165px]" title={`${server.geo.asn || ''} ${route.transit || ''}`}>
+              {[server.geo.asn, route.transit].filter(Boolean).join(' · ') || server.geo.isp}
+            </span>
+          </div>
+          {server.custom_route ? (
+            <div className="font-mono-num text-[11px] text-cyan-300 truncate">{server.custom_route}</div>
+          ) : (
+            <div className="flex flex-wrap items-center gap-1 font-mono-num">
+              {(
+                [
+                  ['CT', route.ct],
+                  ['CU', route.cu],
+                  ['CM', route.cm],
+                ] as const
+              )
+                .filter(([, v]) => Boolean(v))
+                .map(([label, val]) => {
+                  const tone = routeBadgeTone(val!);
+                  const cls =
+                    tone === 'premium'
+                      ? 'bg-emerald-500/15 text-emerald-300 border-emerald-400/30'
+                      : tone === 'mid'
+                      ? 'bg-indigo-500/15 text-indigo-300 border-indigo-400/30'
+                      : 'bg-[var(--bg-chip)] text-[var(--text-secondary)] border-[var(--border-subtle)]';
+                  return (
+                    <span key={label} className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border ${cls}`}>
+                      <span className="opacity-65">{label}</span>
+                      <span>{val}</span>
+                    </span>
+                  );
+                })}
+            </div>
+          )}
+        </div>
+      )}
+
       {/* 4-Line Latency Strip */}
       {settings.showLatency && server.latency && server.latency.length > 0 && (
         <button
@@ -214,9 +274,24 @@ export const ServerCard: React.FC<ServerCardProps> = ({ server, settings, onOpen
 
       {/* Optional Expiry / Price Footer */}
       {(server.expiry || server.price) && (
-        <div className="flex items-center justify-between text-[10px] font-mono-num text-[var(--text-muted)] pt-1 border-t border-[var(--border-subtle)]">
-          <span>{server.expiry ? `${tr.expiry}: ${server.expiry}` : ''}</span>
-          <span>{server.price}</span>
+        <div className="flex items-center justify-between gap-2 text-[10px] font-mono-num text-[var(--text-muted)] pt-1.5 border-t border-[var(--border-subtle)]">
+          <div className="flex items-center gap-1.5 min-w-0">
+            {server.expiry && <span className="truncate">{server.expiry}</span>}
+            {expiryInfo && (
+              <span
+                className={`px-1.5 py-0.2 rounded border shrink-0 ${
+                  expiryInfo.tone === 'bad'
+                    ? 'bg-rose-500/15 text-rose-400 border-rose-500/30'
+                    : expiryInfo.tone === 'warn'
+                    ? 'bg-amber-500/15 text-amber-400 border-amber-500/30'
+                    : 'bg-emerald-500/10 text-emerald-400 border-emerald-500/25'
+                }`}
+              >
+                {expiryInfo.label}
+              </span>
+            )}
+          </div>
+          <span className="shrink-0 text-[var(--text-secondary)]">{server.price}</span>
         </div>
       )}
     </div>

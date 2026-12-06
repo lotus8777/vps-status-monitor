@@ -141,6 +141,10 @@ class TelemetryDB:
                     swap_total INTEGER DEFAULT 0,
                     disk_total INTEGER DEFAULT 0,
                     agent_version TEXT DEFAULT '',
+                    provider TEXT DEFAULT '',
+                    asn TEXT DEFAULT '',
+                    route_json TEXT DEFAULT '{}',
+                    custom_route TEXT DEFAULT '',
                     expiry TEXT DEFAULT '',
                     price TEXT DEFAULT '',
                     last_seen REAL DEFAULT 0,
@@ -198,6 +202,17 @@ class TelemetryDB:
                     "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
                     (k, v),
                 )
+            existing_cols = {
+                r["name"] for r in self._conn.execute("PRAGMA table_info(servers)").fetchall()
+            }
+            for col_name, col_def in (
+                ("provider", "TEXT DEFAULT ''"),
+                ("asn", "TEXT DEFAULT ''"),
+                ("route_json", "TEXT DEFAULT '{}'"),
+                ("custom_route", "TEXT DEFAULT ''"),
+            ):
+                if col_name not in existing_cols:
+                    self._conn.execute(f"ALTER TABLE servers ADD COLUMN {col_name} {col_def}")
             self._conn.commit()
 
     def _warm_buffers(self) -> None:
@@ -275,10 +290,11 @@ class TelemetryDB:
         geo = payload.get("geo") or {}
         system = payload.get("system") or {}
         metrics = payload.get("metrics") or {}
+        route_raw = payload.get("route")
 
         with self._lock:
             existing = self._conn.execute(
-                "SELECT id, name, custom_name, group_name, first_seen, country, country_code, region, city, isp, lat, lon, public_ipv4, public_ipv6 FROM servers WHERE id = ?",
+                "SELECT id, name, custom_name, group_name, first_seen, country, country_code, region, city, isp, asn, lat, lon, public_ipv4, public_ipv6, route_json FROM servers WHERE id = ?",
                 (server_id,),
             ).fetchone()
 
@@ -289,10 +305,15 @@ class TelemetryDB:
             region = str(geo.get("region") or (existing["region"] if existing else "") or "")
             city = str(geo.get("city") or (existing["city"] if existing else "") or "")
             isp = str(geo.get("isp") or (existing["isp"] if existing else "") or "")
+            asn = str(geo.get("asn") or (existing["asn"] if existing else "") or "")
             lat = float(geo["lat"]) if isinstance(geo.get("lat"), (int, float)) else float(existing["lat"] if existing else 0.0)
             lon = float(geo["lon"]) if isinstance(geo.get("lon"), (int, float)) else float(existing["lon"] if existing else 0.0)
             pub_v4 = str(geo.get("public_ipv4") or (existing["public_ipv4"] if existing else "") or "")
             pub_v6 = str(geo.get("public_ipv6") or (existing["public_ipv6"] if existing else "") or "")
+            if isinstance(route_raw, dict) and route_raw:
+                route_json = json.dumps(route_raw, ensure_ascii=False, separators=(",", ":"))
+            else:
+                route_json = str((existing["route_json"] if existing else "{}") or "{}")
 
             if existing:
                 custom_name = int(existing["custom_name"] or 0)
@@ -339,11 +360,11 @@ class TelemetryDB:
                     """
                     UPDATE servers SET
                         hostname = ?, alias = ?, name = ?, group_name = ?,
-                        country = ?, country_code = ?, region = ?, city = ?, isp = ?,
+                        country = ?, country_code = ?, region = ?, city = ?, isp = ?, asn = ?,
                         lat = ?, lon = ?, public_ipv4 = ?, public_ipv6 = ?,
                         os_name = ?, os_id = ?, kernel = ?, arch = ?,
                         cpu_model = ?, cpu_cores = ?, mem_total = ?, swap_total = ?,
-                        disk_total = ?, agent_version = ?, last_seen = ?, latest_json = ?
+                        disk_total = ?, agent_version = ?, route_json = ?, last_seen = ?, latest_json = ?
                     WHERE id = ?
                     """,
                     (
@@ -356,6 +377,7 @@ class TelemetryDB:
                         region,
                         city,
                         isp,
+                        asn,
                         lat,
                         lon,
                         pub_v4,
@@ -370,6 +392,7 @@ class TelemetryDB:
                         int(system.get("swap_total") or latest_snapshot["swap_total"]),
                         int(system.get("disk_total") or latest_snapshot["disk_total"]),
                         str(system.get("agent_version") or "1.0.0"),
+                        route_json,
                         now,
                         json.dumps(latest_snapshot, separators=(",", ":")),
                         server_id,
@@ -380,11 +403,12 @@ class TelemetryDB:
                     """
                     INSERT INTO servers (
                         id, hostname, alias, name, custom_name, group_name, sort_order,
-                        country, country_code, region, city, isp, lat, lon,
+                        country, country_code, region, city, isp, asn, lat, lon,
                         public_ipv4, public_ipv6, os_name, os_id, kernel, arch,
                         cpu_model, cpu_cores, mem_total, swap_total, disk_total,
-                        agent_version, expiry, price, last_seen, first_seen, latest_json
-                    ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', ?, ?, ?)
+                        agent_version, provider, route_json, custom_route, expiry, price,
+                        last_seen, first_seen, latest_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, '', '', '', ?, ?, ?)
                     """,
                     (
                         server_id,
@@ -398,6 +422,7 @@ class TelemetryDB:
                         region,
                         city,
                         isp,
+                        asn,
                         lat,
                         lon,
                         pub_v4,
@@ -412,6 +437,7 @@ class TelemetryDB:
                         int(system.get("swap_total") or latest_snapshot["swap_total"]),
                         int(system.get("disk_total") or latest_snapshot["disk_total"]),
                         str(system.get("agent_version") or "1.0.0"),
+                        route_json,
                         now,
                         first_seen,
                         json.dumps(latest_snapshot, separators=(",", ":")),
@@ -533,6 +559,12 @@ class TelemetryDB:
             latest = json.loads(row["latest_json"] or "{}")
         except json.JSONDecodeError:
             latest = {}
+        try:
+            route = json.loads(row["route_json"] or "{}")
+            if not isinstance(route, dict):
+                route = {}
+        except json.JSONDecodeError:
+            route = {}
 
         # Recent latency summary per target
         lat_map = self._mem_latency.get(sid, {})
@@ -578,6 +610,7 @@ class TelemetryDB:
                 "region": row["region"],
                 "city": row["city"],
                 "isp": row["isp"],
+                "asn": row["asn"] or "",
                 "lat": row["lat"],
                 "lon": row["lon"],
                 "public_ipv4": row["public_ipv4"],
@@ -595,6 +628,9 @@ class TelemetryDB:
                 "disk_total": row["disk_total"],
                 "agent_version": row["agent_version"],
             },
+            "provider": row["provider"] or "",
+            "custom_route": row["custom_route"] or "",
+            "route": route,
             "expiry": row["expiry"],
             "price": row["price"],
             "metrics": latest,
@@ -640,6 +676,8 @@ class TelemetryDB:
             sort_order = int(payload.get("sort_order", row["sort_order"] or 0))
             expiry = str(payload.get("expiry", row["expiry"] or "")).strip()
             price = str(payload.get("price", row["price"] or "")).strip()
+            provider = str(payload.get("provider", row["provider"] or "")).strip()
+            custom_route = str(payload.get("custom_route", row["custom_route"] or "")).strip()
             country_code = str(payload.get("country_code", row["country_code"] or "")).strip().upper()
             city = str(payload.get("city", row["city"] or "")).strip()
             custom_name = 1 if payload.get("custom_name", True) else 0
@@ -648,10 +686,22 @@ class TelemetryDB:
                 """
                 UPDATE servers SET
                     name = ?, custom_name = ?, group_name = ?, sort_order = ?,
-                    expiry = ?, price = ?, country_code = ?, city = ?
+                    provider = ?, custom_route = ?, expiry = ?, price = ?, country_code = ?, city = ?
                 WHERE id = ?
                 """,
-                (name, custom_name, group_name, sort_order, expiry, price, country_code, city, server_id),
+                (
+                    name,
+                    custom_name,
+                    group_name,
+                    sort_order,
+                    provider,
+                    custom_route,
+                    expiry,
+                    price,
+                    country_code,
+                    city,
+                    server_id,
+                ),
             )
             self._conn.commit()
         return self.get_server(server_id)

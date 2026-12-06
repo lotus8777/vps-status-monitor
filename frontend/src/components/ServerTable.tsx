@@ -1,6 +1,13 @@
 import React from 'react';
 import { DisplaySettings, ServerNode } from '../types';
-import { formatBytes, formatSpeed, formatUptime, latencyTone, pct } from '../utils/format';
+import {
+  formatBytes,
+  formatExpiryCountdown,
+  formatSpeed,
+  formatUptime,
+  latencyTone,
+  pct,
+} from '../utils/format';
 import { t } from '../utils/i18n';
 import { CountryFlag } from './Flags';
 
@@ -21,6 +28,7 @@ export const ServerTable: React.FC<ServerTableProps> = ({ servers, settings, onO
             <tr className="border-b border-[var(--border-subtle)] text-[11px] text-[var(--text-muted)] uppercase tracking-wider">
               <th className="py-3 px-4 font-medium">{tr.nodesTitle}</th>
               <th className="py-3 px-3 font-medium">Status</th>
+              <th className="py-3 px-3 font-medium">{tr.provider} / {tr.routeInfo}</th>
               <th className="py-3 px-3 font-medium">{tr.cpu}</th>
               <th className="py-3 px-3 font-medium">{tr.memory}</th>
               <th className="py-3 px-3 font-medium">{tr.disk}</th>
@@ -35,6 +43,11 @@ export const ServerTable: React.FC<ServerTableProps> = ({ servers, settings, onO
               const cpuPct = m.cpu || 0;
               const memPct = pct(m.mem_used, m.mem_total || s.system.mem_total);
               const diskPct = pct(m.disk_used, m.disk_total || s.system.disk_total);
+              const expiryInfo = formatExpiryCountdown(s.expiry, settings.lang);
+              const routeSummary =
+                s.custom_route ||
+                s.route?.summary ||
+                [s.route?.ct, s.route?.cu, s.route?.cm].filter(Boolean).join(' · ');
 
               return (
                 <tr
@@ -64,6 +77,18 @@ export const ServerTable: React.FC<ServerTableProps> = ({ servers, settings, onO
                       <span className={`w-1.5 h-1.5 rounded-full ${s.online ? 'bg-emerald-400' : 'bg-rose-400'}`} />
                       {formatUptime(m.uptime || 0, settings.lang)}
                     </span>
+                    {expiryInfo && (
+                      <div className="text-[10px] text-[var(--text-muted)] mt-0.5">{expiryInfo.label}</div>
+                    )}
+                  </td>
+                  <td className="py-3 px-3 font-mono-num">
+                    <div className="text-[var(--text-primary)] text-[11px] font-medium">
+                      {s.provider || s.geo.isp || '—'}
+                      {s.geo.asn && <span className="text-[10px] text-[var(--text-muted)] ml-1">{s.geo.asn}</span>}
+                    </div>
+                    <div className="text-[10px] text-cyan-400/90 truncate max-w-[210px]" title={routeSummary}>
+                      {routeSummary || '—'}
+                    </div>
                   </td>
                   <td className="py-3 px-3 font-mono-num whitespace-nowrap">
                     <div className="text-[var(--text-primary)]">{cpuPct.toFixed(1)}%</div>

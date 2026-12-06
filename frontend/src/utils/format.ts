@@ -73,3 +73,51 @@ export function countryEmoji(cc: string): string {
     A + code.charCodeAt(1) - 65
   );
 }
+
+export function formatExpiryCountdown(
+  expiry: string,
+  lang: 'zh' | 'en' = 'zh'
+): { label: string; tone: 'good' | 'warn' | 'bad' } | null {
+  const clean = (expiry || '').trim();
+  if (!clean) return null;
+  const match = clean.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!match) return { label: clean, tone: 'good' };
+  const target = new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
+  if (Number.isNaN(target.getTime())) return { label: clean, tone: 'good' };
+
+  const now = new Date();
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const diffDays = Math.round((target.getTime() - today.getTime()) / 86400000);
+
+  if (diffDays < 0) {
+    const abs = Math.abs(diffDays);
+    return {
+      label: lang === 'zh' ? `已过期 ${abs} 天` : `Expired ${abs}d`,
+      tone: 'bad',
+    };
+  }
+  if (diffDays === 0) {
+    return { label: lang === 'zh' ? '今日到期' : 'Due today', tone: 'bad' };
+  }
+  if (diffDays <= 14) {
+    return {
+      label: lang === 'zh' ? `剩余 ${diffDays} 天` : `${diffDays}d left`,
+      tone: 'warn',
+    };
+  }
+  return {
+    label: lang === 'zh' ? `剩余 ${diffDays} 天` : `${diffDays}d left`,
+    tone: 'good',
+  };
+}
+
+export function routeBadgeTone(line: string): 'premium' | 'mid' | 'standard' {
+  const upper = (line || '').toUpperCase();
+  if (upper.includes('GIA') || upper.includes('9929') || upper.includes('CMIN2')) {
+    return 'premium';
+  }
+  if (upper.includes('CN2 GT') || upper.includes('CN2')) {
+    return 'mid';
+  }
+  return 'standard';
+}

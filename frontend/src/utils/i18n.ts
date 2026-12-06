@@ -98,6 +98,12 @@ export const dict = {
     price: '月付/备注',
     group: '分组',
     displayName: '显示名称',
+    provider: 'VPS 运营商',
+    routeInfo: '网络线路',
+    customRoute: '自定义线路备注（留空自动探测）',
+    transit: '上游路由 / ASN',
+    sortOrder: '排序权重',
+    clear: '清空',
   },
   en: {
     liveStream: 'LIVE SSE',
@@ -196,6 +202,12 @@ export const dict = {
     price: 'Price / Note',
     group: 'Group',
     displayName: 'Display Name',
+    provider: 'VPS Provider',
+    routeInfo: 'Network Route',
+    customRoute: 'Route Override (blank = auto)',
+    transit: 'Transit / ASN',
+    sortOrder: 'Order',
+    clear: 'Clear',
   },
 } as const;
 

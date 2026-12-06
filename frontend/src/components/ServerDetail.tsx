@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { ArrowLeft, Cpu, Globe, HardDrive, Network, Server } from 'lucide-react';
 import { HistoryResponse, LangMode, ServerNode } from '../types';
-import { formatBytes, formatSpeed, formatUptime } from '../utils/format';
+import { formatBytes, formatExpiryCountdown, formatSpeed, formatUptime } from '../utils/format';
 import { t } from '../utils/i18n';
 import { CountryFlag, OsBadge } from './Flags';
 import { LatencyDetailChart, ResourceCharts } from './TelemetryCharts';
@@ -90,9 +90,15 @@ export const ServerDetail: React.FC<ServerDetailProps> = ({ server, initialTab, 
                   {server.online ? tr.online : tr.offline} · {formatUptime(m.uptime || 0, lang)}
                 </span>
                 <OsBadge osId={server.system.os_id} osName={server.system.os_name} />
+                {server.provider && (
+                  <span className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-indigo-500/15 text-indigo-300 border border-indigo-400/30">
+                    {server.provider}
+                  </span>
+                )}
               </div>
               <div className="text-xs font-mono-num text-[var(--text-muted)] mt-0.5">
                 {server.alias || server.hostname} · {server.geo.city}, {server.geo.country} · {server.geo.isp}
+                {server.geo.asn ? ` (${server.geo.asn})` : ''}
               </div>
             </div>
           </div>
@@ -161,6 +167,33 @@ export const ServerDetail: React.FC<ServerDetailProps> = ({ server, initialTab, 
               <span className="text-[var(--text-muted)]">{tr.locationIsp}</span>
               <span className="font-mono-num text-[var(--text-primary)] text-right">
                 {server.geo.city || '—'}, {server.geo.region || server.geo.country} · {server.geo.isp || '—'}
+              </span>
+            </div>
+            <div className="py-2 flex justify-between gap-4">
+              <span className="text-[var(--text-muted)]">{tr.provider}</span>
+              <span className="font-mono-num text-[var(--text-primary)] text-right">
+                {server.provider || server.geo.isp || '—'}
+                {server.expiry ? ` · ${server.expiry}` : ''}
+                {(() => {
+                  const exp = formatExpiryCountdown(server.expiry, lang);
+                  return exp ? ` (${exp.label})` : '';
+                })()}
+                {server.price ? ` · ${server.price}` : ''}
+              </span>
+            </div>
+            <div className="py-2 flex justify-between gap-4">
+              <span className="text-[var(--text-muted)]">{tr.routeInfo}</span>
+              <span className="font-mono-num text-cyan-300 text-right">
+                {server.custom_route ||
+                  server.route?.summary ||
+                  [server.route?.ct, server.route?.cu, server.route?.cm].filter(Boolean).join(' · ') ||
+                  '—'}
+              </span>
+            </div>
+            <div className="py-2 flex justify-between gap-4">
+              <span className="text-[var(--text-muted)]">{tr.transit}</span>
+              <span className="font-mono-num text-[var(--text-primary)] text-right">
+                {[server.geo.asn, server.route?.transit].filter(Boolean).join(' · ') || '—'}
               </span>
             </div>
             <div className="py-2 flex justify-between gap-4">

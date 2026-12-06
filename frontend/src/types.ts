@@ -4,10 +4,21 @@ export interface GeoInfo {
   region: string;
   city: string;
   isp: string;
+  asn?: string;
   lat: number;
   lon: number;
   public_ipv4: string;
   public_ipv6: string;
+}
+
+export interface RouteInfo {
+  ct?: string;
+  cu?: string;
+  cm?: string;
+  transit?: string;
+  asn?: string;
+  summary?: string;
+  updated_at?: number;
 }
 
 export interface SystemInfo {
@@ -75,6 +86,9 @@ export interface ServerNode {
   first_seen: number;
   geo: GeoInfo;
   system: SystemInfo;
+  provider: string;
+  custom_route: string;
+  route?: RouteInfo;
   expiry: string;
   price: string;
   metrics: ServerMetrics;

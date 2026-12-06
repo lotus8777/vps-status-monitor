@@ -198,11 +198,19 @@ export function App() {
           s.name,
           s.alias,
           s.hostname,
+          s.provider,
+          s.custom_route,
           s.geo.country,
           s.geo.city,
           s.geo.isp,
+          s.geo.asn,
           s.geo.public_ipv4,
           s.group_name,
+          s.route?.summary,
+          s.route?.ct,
+          s.route?.cu,
+          s.route?.cm,
+          s.route?.transit,
         ]
           .join(' ')
           .toLowerCase();
