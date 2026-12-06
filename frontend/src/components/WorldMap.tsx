@@ -76,30 +76,32 @@ export const WorldMap: React.FC<WorldMapProps> = ({
       const maxLon = Math.max(...lons);
       const minLat = Math.min(...lats);
       const maxLat = Math.max(...lats);
-      const padLon = Math.max(14, (maxLon - minLon) * 0.28);
-      const padLat = Math.max(9, (maxLat - minLat) * 0.35);
-      const focusBox: GeoJSON.Feature<GeoJSON.Polygon> = {
+      const padLon = Math.max(10, (maxLon - minLon) * 0.22);
+      const padLat = Math.max(7, (maxLat - minLat) * 0.35);
+      const centerLon = (minLon + maxLon) / 2;
+      if (maxLon - minLon < 160) {
+        proj.rotate([-centerLon, 0]);
+      }
+      const focusPoints: GeoJSON.Feature<GeoJSON.MultiPoint> = {
         type: 'Feature',
         properties: {},
         geometry: {
-          type: 'Polygon',
+          type: 'MultiPoint',
           coordinates: [
-            [
-              [Math.max(-179, minLon - padLon), Math.max(-70, minLat - padLat)],
-              [Math.min(179, maxLon + padLon), Math.max(-70, minLat - padLat)],
-              [Math.min(179, maxLon + padLon), Math.min(80, maxLat + padLat)],
-              [Math.max(-179, minLon - padLon), Math.min(80, maxLat + padLat)],
-              [Math.max(-179, minLon - padLon), Math.max(-70, minLat - padLat)],
-            ],
+            [Math.max(-179, minLon - padLon), Math.max(-70, minLat - padLat)],
+            [Math.min(179, maxLon + padLon), Math.max(-70, minLat - padLat)],
+            [Math.min(179, maxLon + padLon), Math.min(80, maxLat + padLat)],
+            [Math.max(-179, minLon - padLon), Math.min(80, maxLat + padLat)],
+            ...geoServers.map((s) => [s.geo.lon, s.geo.lat] as [number, number]),
           ],
         },
       };
       proj.fitExtent(
         [
-          [16, 16],
-          [WIDTH - 16, HEIGHT - 16],
+          [24, 24],
+          [WIDTH - 24, HEIGHT - 24],
         ],
-        focusBox
+        focusPoints
       );
     } else {
       proj.fitExtent(
