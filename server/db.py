@@ -99,6 +99,9 @@ class TelemetryDB:
             lambda: defaultdict(lambda: deque(maxlen=60))
         )
         self._fleet_history: deque[dict[str, Any]] = deque(maxlen=RING_MAX_POINTS)
+        self._owner_fleet_history: dict[str, deque[dict[str, Any]]] = defaultdict(
+            lambda: deque(maxlen=RING_MAX_POINTS)
+        )
         self._last_persist_ts: dict[str, float] = {}
         self._last_latency_batch_ts: dict[str, float] = {}
         self._last_fleet_bucket: int = 0
@@ -547,19 +550,30 @@ class TelemetryDB:
         if bucket <= self._last_fleet_bucket:
             return
         self._last_fleet_bucket = bucket
-        rows = self._conn.execute("SELECT last_seen, latest_json FROM servers").fetchall()
+        rows = self._conn.execute("SELECT owner_username, last_seen, latest_json FROM servers").fetchall()
         total_rx = 0.0
         total_tx = 0.0
         online = 0
+        per_owner: dict[str, list[float | int]] = {
+            k: [0.0, 0.0, 0] for k in self._owner_fleet_history.keys()
+        }
         for r in rows:
+            owner_key = str(r["owner_username"] or "").strip().lower()
+            if owner_key not in per_owner:
+                per_owner[owner_key] = [0.0, 0.0, 0]
             if now - float(r["last_seen"] or 0.0) <= ONLINE_TIMEOUT_SEC:
                 online += 1
                 try:
                     m = json.loads(r["latest_json"] or "{}")
                 except json.JSONDecodeError:
                     m = {}
-                total_rx += float(m.get("net_rx_speed", 0.0))
-                total_tx += float(m.get("net_tx_speed", 0.0))
+                rx = float(m.get("net_rx_speed", 0.0))
+                tx = float(m.get("net_tx_speed", 0.0))
+                total_rx += rx
+                total_tx += tx
+                per_owner[owner_key][0] = float(per_owner[owner_key][0]) + rx
+                per_owner[owner_key][1] = float(per_owner[owner_key][1]) + tx
+                per_owner[owner_key][2] = int(per_owner[owner_key][2]) + 1
         self._fleet_history.append(
             {
                 "ts": bucket * 2,
@@ -568,6 +582,15 @@ class TelemetryDB:
                 "online": online,
             }
         )
+        for owner_key, (orx, otx, oonline) in per_owner.items():
+            self._owner_fleet_history[owner_key].append(
+                {
+                    "ts": bucket * 2,
+                    "rx_speed": round(float(orx), 1),
+                    "tx_speed": round(float(otx), 1),
+                    "online": int(oonline),
+                }
+            )
 
     def _maybe_prune(self, now: float) -> None:
         if now - self._last_prune_ts < PRUNE_INTERVAL_SEC:
@@ -669,15 +692,88 @@ class TelemetryDB:
             "latency": latency_summary,
         }
 
-    def get_snapshot(self, include_ip: bool | None = None) -> dict[str, Any]:
+    @staticmethod
+    def _owner_matches(
+        row_owner: Any,
+        owner_username: str | None,
+        include_unowned: bool = False,
+    ) -> bool:
+        if owner_username is None:
+            return True
+        ro = str(row_owner or "").strip().lower()
+        target = owner_username.strip().lower()
+        if not ro:
+            return bool(include_unowned)
+        return bool(target) and ro == target
+
+    def _get_scoped_fleet_history(
+        self,
+        owner_username: str | None,
+        include_unowned: bool = False,
+    ) -> list[dict[str, Any]]:
+        if owner_username is None:
+            return list(self._fleet_history)
+        target = owner_username.strip().lower()
+        if not include_unowned:
+            return list(self._owner_fleet_history.get(target, ()))
+        unowned_hist = list(self._owner_fleet_history.get("", ()))
+        own_hist = list(self._owner_fleet_history.get(target, ())) if target else []
+        if not own_hist:
+            return unowned_hist
+        if not unowned_hist:
+            return own_hist
+        merged: dict[int, dict[str, Any]] = {}
+        for item in unowned_hist + own_hist:
+            ts = int(item["ts"])
+            if ts not in merged:
+                merged[ts] = {
+                    "ts": ts,
+                    "rx_speed": float(item["rx_speed"]),
+                    "tx_speed": float(item["tx_speed"]),
+                    "online": int(item["online"]),
+                }
+            else:
+                merged[ts]["rx_speed"] = round(merged[ts]["rx_speed"] + float(item["rx_speed"]), 1)
+                merged[ts]["tx_speed"] = round(merged[ts]["tx_speed"] + float(item["tx_speed"]), 1)
+                merged[ts]["online"] += int(item["online"])
+        return [merged[k] for k in sorted(merged.keys())][-RING_MAX_POINTS:]
+
+    def get_snapshot(
+        self,
+        include_ip: bool | None = None,
+        owner_username: str | None = None,
+        include_unowned: bool = False,
+    ) -> dict[str, Any]:
         now = time.time()
         with self._lock:
             cfg = self.get_config()
             show_ip = cfg["show_ip"] if include_ip is None else include_ip
             target_names = [t["name"] for t in cfg["probe_targets"]]
-            rows = self._conn.execute(
-                "SELECT * FROM servers ORDER BY sort_order ASC, name ASC, id ASC"
-            ).fetchall()
+            if owner_username is None:
+                rows = self._conn.execute(
+                    "SELECT * FROM servers ORDER BY sort_order ASC, name ASC, id ASC"
+                ).fetchall()
+            else:
+                target = owner_username.strip().lower()
+                if include_unowned:
+                    rows = self._conn.execute(
+                        """
+                        SELECT * FROM servers
+                        WHERE TRIM(COALESCE(owner_username, '')) = ''
+                           OR LOWER(TRIM(COALESCE(owner_username, ''))) = ?
+                        ORDER BY sort_order ASC, name ASC, id ASC
+                        """,
+                        (target,),
+                    ).fetchall()
+                else:
+                    rows = self._conn.execute(
+                        """
+                        SELECT * FROM servers
+                        WHERE LOWER(TRIM(COALESCE(owner_username, ''))) = ?
+                        ORDER BY sort_order ASC, name ASC, id ASC
+                        """,
+                        (target,),
+                    ).fetchall()
             servers = [self._build_server_dto(r, now, target_names, include_ip=show_ip) for r in rows]
             online_count = sum(1 for s in servers if s["online"])
             self._maybe_record_fleet_bucket(now)
@@ -685,18 +781,24 @@ class TelemetryDB:
                 "server_time": now,
                 "online_count": online_count,
                 "total_count": len(servers),
-                "fleet_history": list(self._fleet_history),
+                "fleet_history": self._get_scoped_fleet_history(owner_username, include_unowned),
                 "servers": servers,
             }
 
-    def get_server(self, server_id: str, include_ip: bool | None = None) -> dict[str, Any] | None:
+    def get_server(
+        self,
+        server_id: str,
+        include_ip: bool | None = None,
+        owner_username: str | None = None,
+        include_unowned: bool = False,
+    ) -> dict[str, Any] | None:
         now = time.time()
         with self._lock:
             cfg = self.get_config()
             show_ip = cfg["show_ip"] if include_ip is None else include_ip
             target_names = [t["name"] for t in cfg["probe_targets"]]
             row = self._conn.execute("SELECT * FROM servers WHERE id = ?", (server_id,)).fetchone()
-            if not row:
+            if not row or not self._owner_matches(row["owner_username"], owner_username, include_unowned):
                 return None
             return self._build_server_dto(row, now, target_names, include_ip=show_ip)
 
@@ -781,7 +883,7 @@ class TelemetryDB:
             ).fetchone()
             if existing_srv and not is_admin:
                 srv_owner = existing_srv["owner_username"] or ""
-                if srv_owner != owner_username:
+                if srv_owner.strip().lower() != owner_username.strip().lower():
                     raise PermissionError("Node ID is already claimed")
 
             existing_tok = self._conn.execute(
@@ -789,7 +891,11 @@ class TelemetryDB:
                 (node_id,),
             ).fetchone()
             if existing_tok:
-                if not is_admin and existing_tok["owner_username"] != owner_username:
+                if (
+                    not is_admin
+                    and str(existing_tok["owner_username"] or "").strip().lower()
+                    != owner_username.strip().lower()
+                ):
                     raise PermissionError("Node ID is already claimed")
             elif not is_admin:
                 cnt = self._conn.execute(
@@ -847,15 +953,24 @@ class TelemetryDB:
             self._conn.commit()
             return cur.rowcount > 0
 
-    def get_history(self, server_id: str, hours: float) -> dict[str, Any]:
+    def get_history(
+        self,
+        server_id: str,
+        hours: float,
+        owner_username: str | None = None,
+        include_unowned: bool = False,
+    ) -> dict[str, Any] | None:
         hours = max(0.05, min(float(hours), 48.0))
         now = time.time()
         cutoff = now - hours * 3600.0
 
         with self._lock:
-            srv = self._conn.execute("SELECT first_seen, last_seen FROM servers WHERE id = ?", (server_id,)).fetchone()
-            if not srv:
-                return {"resources": [], "latency": {}, "uptime_segments": [], "uptime_pct": 0.0}
+            srv = self._conn.execute(
+                "SELECT first_seen, last_seen, owner_username FROM servers WHERE id = ?",
+                (server_id,),
+            ).fetchone()
+            if not srv or not self._owner_matches(srv["owner_username"], owner_username, include_unowned):
+                return None
 
             if hours <= 0.2:
                 raw_metrics = [m for m in self._mem_metrics.get(server_id, []) if m["ts"] >= cutoff]

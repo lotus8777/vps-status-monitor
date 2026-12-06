@@ -192,6 +192,14 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
             )
             return False
 
+        def _viewer_scope(self) -> tuple[str | None, bool]:
+            sso_user = self._get_sso_user()
+            if sso_user:
+                uname = str(sso_user.get("username") or "").strip()
+                is_admin = sso_user.get("role") == "admin"
+                return (uname, is_admin)
+            return (None, True)
+
         def _require_admin(self) -> bool:
             token = self._bearer_token()
             if ctx.sessions.verify(token):
@@ -250,7 +258,11 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
             if path == "/api/servers":
                 if not self._require_viewer_api():
                     return
-                self._send_json(HTTPStatus.OK, ctx.db.get_snapshot())
+                owner_u, inc_unowned = self._viewer_scope()
+                self._send_json(
+                    HTTPStatus.OK,
+                    ctx.db.get_snapshot(owner_username=owner_u, include_unowned=inc_unowned),
+                )
                 return
 
             if path == "/api/server":
@@ -260,7 +272,8 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                 if not sid:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Missing id"})
                     return
-                srv = ctx.db.get_server(sid)
+                owner_u, inc_unowned = self._viewer_scope()
+                srv = ctx.db.get_server(sid, owner_username=owner_u, include_unowned=inc_unowned)
                 if not srv:
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": "Server not found"})
                     return
@@ -278,20 +291,31 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                     hours = float((qs.get("hours") or ["1"])[0])
                 except ValueError:
                     hours = 1.0
-                self._send_json(HTTPStatus.OK, ctx.db.get_history(sid, hours))
+                owner_u, inc_unowned = self._viewer_scope()
+                hist = ctx.db.get_history(
+                    sid, hours, owner_username=owner_u, include_unowned=inc_unowned
+                )
+                if hist is None:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "Server not found"})
+                    return
+                self._send_json(HTTPStatus.OK, hist)
                 return
 
             if path == "/api/stream":
                 if not self._require_viewer_api():
                     return
-                self._handle_sse()
+                owner_u, inc_unowned = self._viewer_scope()
+                self._handle_sse(owner_username=owner_u, include_unowned=inc_unowned)
                 return
 
             if path == "/api/admin/info":
                 if not self._require_admin():
                     return
                 cfg = ctx.db.get_config()
-                snap = ctx.db.get_snapshot(include_ip=True)
+                owner_u, inc_unowned = self._viewer_scope()
+                snap = ctx.db.get_snapshot(
+                    include_ip=True, owner_username=owner_u, include_unowned=inc_unowned
+                )
                 server_ips = {
                     s["id"]: {
                         "ipv4": s["geo"].get("public_ipv4", ""),
@@ -476,7 +500,11 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
 
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
 
-        def _handle_sse(self) -> None:
+        def _handle_sse(
+            self,
+            owner_username: str | None = None,
+            include_unowned: bool = False,
+        ) -> None:
             if not ctx.acquire_sse():
                 self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "Too many SSE subscribers"})
                 return
@@ -490,7 +518,10 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
 
                 last_ping = time.monotonic()
                 while True:
-                    snap = ctx.db.get_snapshot()
+                    snap = ctx.db.get_snapshot(
+                        owner_username=owner_username,
+                        include_unowned=include_unowned,
+                    )
                     payload = json.dumps(snap, ensure_ascii=False, separators=(",", ":"))
                     msg = f"event: snapshot\ndata: {payload}\n\n".encode("utf-8")
                     self.wfile.write(msg)
