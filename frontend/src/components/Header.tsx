@@ -141,13 +141,15 @@ export const Header: React.FC<HeaderProps> = ({
             </a>
           ) : null}
 
-          <button
-            onClick={() => onNavigate('#/admin')}
-            className="inline-flex items-center gap-1.5 h-9 px-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:border-cyan-400/50 text-xs font-medium text-[var(--text-primary)] cursor-pointer transition-colors"
-          >
-            <Shield className="w-3.5 h-3.5 text-cyan-400" />
-            <span className="hidden sm:inline">{tr.adminPanel}</span>
-          </button>
+          {ssoUser?.role === 'admin' && (
+            <button
+              onClick={() => onNavigate('#/admin')}
+              className="inline-flex items-center gap-1.5 h-9 px-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:border-cyan-400/50 text-xs font-medium text-[var(--text-primary)] cursor-pointer transition-colors"
+            >
+              <Shield className="w-3.5 h-3.5 text-cyan-400" />
+              <span className="hidden sm:inline">{tr.adminPanel}</span>
+            </button>
+          )}
         </div>
       </div>
     </header>

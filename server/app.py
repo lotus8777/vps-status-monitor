@@ -166,6 +166,8 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
             return bool(ctx.settings.auth_verify_url and ctx.settings.auth_public_url)
 
         def _is_authed_viewer(self) -> bool:
+            if self._sso_gate_enabled():
+                return bool(self._get_sso_user())
             return bool(self._get_sso_user()) or ctx.sessions.verify(self._bearer_token())
 
         def _sso_login_url(self) -> str:
@@ -201,6 +203,18 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
             return (None, True)
 
         def _require_admin(self) -> bool:
+            if self._sso_gate_enabled():
+                sso_user = self._get_sso_user()
+                if not sso_user:
+                    self._send_json(
+                        HTTPStatus.UNAUTHORIZED,
+                        {"error": "Sign in required", "login_url": self._sso_login_url()},
+                    )
+                    return False
+                if sso_user.get("role") != "admin":
+                    self._send_json(HTTPStatus.FORBIDDEN, {"error": "Admin privileges required"})
+                    return False
+                return True
             token = self._bearer_token()
             if ctx.sessions.verify(token):
                 return True
@@ -413,6 +427,12 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                 return
 
             if path == "/api/admin/login":
+                if self._sso_gate_enabled():
+                    self._send_json(
+                        HTTPStatus.FORBIDDEN,
+                        {"error": "Local admin password login is disabled; sign in with an SSO admin account"},
+                    )
+                    return
                 try:
                     payload = self._read_json(max_bytes=8192)
                 except ValueError as exc:

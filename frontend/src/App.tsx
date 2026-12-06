@@ -73,6 +73,7 @@ export function App() {
   });
   const [streamState, setStreamState] = useState<'live' | 'polling' | 'reconnecting'>('polling');
   const [ssoUser, setSsoUser] = useState<SSOUser | null>(null);
+  const [meLoaded, setMeLoaded] = useState(false);
   const [authUrl, setAuthUrl] = useState<string>('');
 
   const [selectedRegion, setSelectedRegion] = useState('ALL');
@@ -150,7 +151,8 @@ export function App() {
           setAuthUrl(data.auth_url || '');
         }
       })
-      .catch(() => {});
+      .catch(() => {})
+      .finally(() => setMeLoaded(true));
 
     fetchSnapshot();
 
@@ -298,6 +300,7 @@ export function App() {
             servers={snapshot.servers}
             config={config}
             ssoUser={ssoUser}
+            meLoaded={meLoaded}
             lang={settings.lang}
             onConfigUpdated={(cfg) => setConfig(cfg)}
             onRefreshServers={fetchSnapshot}

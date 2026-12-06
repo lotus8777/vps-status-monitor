@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { ArrowLeft, Check, Copy, LogOut, Save, Shield, Trash2 } from 'lucide-react';
+import { ArrowLeft, Check, Copy, Save, Shield, Trash2 } from 'lucide-react';
 import { LangMode, ServerNode, SiteConfig, SSOUser } from '../types';
 import { t } from '../utils/i18n';
 
@@ -7,29 +7,25 @@ interface AdminPanelProps {
   servers: ServerNode[];
   config: SiteConfig;
   ssoUser: SSOUser | null;
+  meLoaded: boolean;
   lang: LangMode;
   onConfigUpdated: (cfg: SiteConfig) => void;
   onRefreshServers: () => void;
   onBack: () => void;
 }
 
-const SESSION_KEY = 'vps_pulse_admin_token';
-
 export const AdminPanel: React.FC<AdminPanelProps> = ({
   servers,
   config,
   ssoUser,
+  meLoaded,
   lang,
   onConfigUpdated,
   onRefreshServers,
   onBack,
 }) => {
   const tr = t(lang);
-  const [token, setToken] = useState<string>(() => sessionStorage.getItem(SESSION_KEY) || '');
   const isSsoAdmin = ssoUser?.role === 'admin';
-  const hasAuth = Boolean(token) || isSsoAdmin;
-  const [password, setPassword] = useState('');
-  const [authError, setAuthError] = useState('');
   const [agentToken, setAgentToken] = useState('');
   const [siteTitle, setSiteTitle] = useState(config.site_title);
   const [siteSubtitle, setSiteSubtitle] = useState(config.site_subtitle);
@@ -73,17 +69,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   }, [servers]);
 
   useEffect(() => {
-    if (!hasAuth) return;
-    const headers: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
-    fetch('./api/admin/info', { headers })
-      .then((r) => {
-        if (r.status === 401) {
-          sessionStorage.removeItem(SESSION_KEY);
-          setToken('');
-          return null;
-        }
-        return r.json();
-      })
+    if (!meLoaded || !isSsoAdmin) return;
+    fetch('./api/admin/info')
+      .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
         if (!data) return;
         setAgentToken(data.agent_token || '');
@@ -94,45 +82,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         setServerIps(data.server_ips || {});
       })
       .catch(() => {});
-  }, [hasAuth, token]);
+  }, [meLoaded, isSsoAdmin]);
 
-  const handleLogin = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setAuthError('');
-    try {
-      const res = await fetch('./api/admin/login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        setAuthError(data.error || 'Login failed');
-        return;
-      }
-      sessionStorage.setItem(SESSION_KEY, data.token);
-      setToken(data.token);
-      setPassword('');
-    } catch {
-      setAuthError('Network error');
-    }
-  };
-
-  const handleLogout = async () => {
-    await fetch('./api/admin/logout', {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${token}` },
-    }).catch(() => {});
-    sessionStorage.removeItem(SESSION_KEY);
-    setToken('');
-  };
-
-  const authHeaders = (jsonBody = false): Record<string, string> => {
-    const h: Record<string, string> = {};
-    if (jsonBody) h['Content-Type'] = 'application/json';
-    if (token) h['Authorization'] = `Bearer ${token}`;
-    return h;
-  };
+  const authHeaders = (jsonBody = false): Record<string, string> =>
+    jsonBody ? { 'Content-Type': 'application/json' } : {};
 
   const handleSaveConfig = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -195,40 +148,27 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
           <ArrowLeft className="w-3.5 h-3.5" />
           {tr.backToFleet}
         </button>
-
-        {token && (
-          <button
-            onClick={handleLogout}
-            className="inline-flex items-center gap-1.5 h-9 px-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:border-rose-400/50 text-xs text-rose-400 cursor-pointer"
-          >
-            <LogOut className="w-3.5 h-3.5" />
-            {tr.logoutBtn}
-          </button>
-        )}
       </div>
 
-      {!hasAuth ? (
-        <form onSubmit={handleLogin} className="orbital-card rounded-2xl p-6 max-w-md mx-auto space-y-4">
-          <div className="flex items-center gap-2 text-base font-display font-semibold text-[var(--text-primary)]">
-            <Shield className="w-5 h-5 text-cyan-400" />
-            {tr.adminLoginTitle}
+      {!meLoaded ? (
+        <div className="orbital-card rounded-2xl p-8 max-w-md mx-auto text-center text-sm text-[var(--text-muted)]">
+          {tr.adminVerifying}
+        </div>
+      ) : !isSsoAdmin ? (
+        <div className="orbital-card rounded-2xl p-6 max-w-md mx-auto text-center space-y-3">
+          <Shield className="w-7 h-7 text-rose-400 mx-auto" />
+          <div className="text-base font-display font-semibold text-[var(--text-primary)]">
+            {tr.adminForbiddenTitle}
           </div>
-          <input
-            type="password"
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-            placeholder={tr.adminPasswordPlaceholder}
-            className="w-full h-10 px-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-sm text-[var(--text-primary)] focus:outline-none focus:border-cyan-400"
-            autoFocus
-          />
-          {authError && <div className="text-xs text-rose-400">{authError}</div>}
+          <p className="text-xs text-[var(--text-muted)]">{tr.adminForbiddenDesc}</p>
           <button
-            type="submit"
+            type="button"
+            onClick={onBack}
             className="w-full h-10 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold text-sm cursor-pointer transition-colors"
           >
-            {tr.loginBtn}
+            {tr.backToFleet}
           </button>
-        </form>
+        </div>
       ) : (
         <>
           {notice && (

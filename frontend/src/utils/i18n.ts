@@ -112,6 +112,9 @@ export const dict = {
     joinNodes: '接入节点',
     ssoLogin: '登录 / 注册',
     accountHub: '账号中心',
+    adminVerifying: '正在校验管理员权限...',
+    adminForbiddenTitle: '需要管理员权限',
+    adminForbiddenDesc: '当前统一账号无权访问管理后台，请使用管理员账号登录后重试。',
   },
   en: {
     liveStream: 'LIVE SSE',
@@ -224,6 +227,9 @@ export const dict = {
     joinNodes: 'Connect VPS',
     ssoLogin: 'Sign In',
     accountHub: 'Account',
+    adminVerifying: 'Verifying admin privileges...',
+    adminForbiddenTitle: 'Admin Access Required',
+    adminForbiddenDesc: 'Your current account does not have administrator privileges for this console.',
   },
 } as const;
 
