@@ -14,7 +14,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 import urllib.request
 
 from server.config import Settings, load_settings, verify_password
@@ -138,6 +138,10 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
             return None
 
         def _get_sso_user(self) -> dict[str, Any] | None:
+            if getattr(self, "_sso_checked", False):
+                return self._sso_user
+            self._sso_checked = True
+            self._sso_user = None
             verify_url = ctx.settings.auth_verify_url
             if not verify_url:
                 return None
@@ -145,16 +149,48 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
             if not cookie:
                 return None
             try:
-                req = urllib.request.Request(verify_url, headers={"Cookie": cookie})
+                req = urllib.request.Request(
+                    verify_url,
+                    headers={"Cookie": cookie, "User-Agent": "vps-pulse/1.0"},
+                )
                 with urllib.request.urlopen(req, timeout=1.5) as resp:
-                    if resp.status != 200:
-                        return None
-                    data = json.loads(resp.read().decode("utf-8"))
-                    if data.get("authenticated") and isinstance(data.get("user"), dict):
-                        return data["user"]
+                    if resp.status == 200:
+                        data = json.loads(resp.read().decode("utf-8"))
+                        if data.get("authenticated") and isinstance(data.get("user"), dict):
+                            self._sso_user = data["user"]
             except Exception:
                 pass
-            return None
+            return self._sso_user
+
+        def _sso_gate_enabled(self) -> bool:
+            return bool(ctx.settings.auth_verify_url and ctx.settings.auth_public_url)
+
+        def _is_authed_viewer(self) -> bool:
+            return bool(self._get_sso_user()) or ctx.sessions.verify(self._bearer_token())
+
+        def _sso_login_url(self) -> str:
+            host = (self.headers.get("Host") or "pulse.1x2y.uk").split(",")[0].strip()
+            req_path = self.path or "/"
+            if not req_path.startswith("/"):
+                req_path = "/" + req_path
+            ret = f"https://{host}{req_path}"
+            return f"{ctx.settings.auth_public_url}/#/login?return_to={quote(ret, safe='')}"
+
+        def _send_redirect(self, location: str) -> None:
+            self.send_response(HTTPStatus.FOUND)
+            self.send_header("Location", location)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def _require_viewer_api(self) -> bool:
+            if not self._sso_gate_enabled() or self._is_authed_viewer():
+                return True
+            self._send_json(
+                HTTPStatus.UNAUTHORIZED,
+                {"error": "Sign in required", "login_url": self._sso_login_url()},
+            )
+            return False
 
         def _require_admin(self) -> bool:
             token = self._bearer_token()
@@ -184,6 +220,8 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
             qs = parse_qs(parsed.query)
 
             if path == "/api/config":
+                if not self._require_viewer_api():
+                    return
                 self._send_json(HTTPStatus.OK, ctx.db.get_config())
                 return
 
@@ -210,10 +248,14 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                 return
 
             if path == "/api/servers":
+                if not self._require_viewer_api():
+                    return
                 self._send_json(HTTPStatus.OK, ctx.db.get_snapshot())
                 return
 
             if path == "/api/server":
+                if not self._require_viewer_api():
+                    return
                 sid = (qs.get("id") or [""])[0].strip()
                 if not sid:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Missing id"})
@@ -226,6 +268,8 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                 return
 
             if path == "/api/history":
+                if not self._require_viewer_api():
+                    return
                 sid = (qs.get("id") or [""])[0].strip()
                 if not sid:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Missing id"})
@@ -238,6 +282,8 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                 return
 
             if path == "/api/stream":
+                if not self._require_viewer_api():
+                    return
                 self._handle_sse()
                 return
 
@@ -270,6 +316,10 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
 
             if path == "/agent/agent.py":
                 self._serve_file(ctx.settings.agent_dir / "agent.py", "text/x-python; charset=utf-8")
+                return
+
+            if self._sso_gate_enabled() and not self._is_authed_viewer():
+                self._send_redirect(self._sso_login_url())
                 return
 
             self._serve_static(path)
