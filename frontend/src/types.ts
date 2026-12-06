@@ -115,6 +115,7 @@ export interface SiteConfig {
   site_subtitle: string;
   probe_targets_raw: string;
   probe_targets: { name: string; host: string; port: number }[];
+  show_ip: boolean;
 }
 
 export interface ResourceHistoryPoint {

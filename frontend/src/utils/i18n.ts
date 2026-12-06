@@ -107,6 +107,8 @@ export const dict = {
     mapGlobal: '全球',
     mapFocus: '聚焦节点',
     ipAddress: '公网 IP',
+    showIpLabel: '公开面板显示公网 IP 地址',
+    showIpHint: '关闭后前台卡片、列表、详情页及公开接口均隐藏所有节点 IP',
   },
   en: {
     liveStream: 'LIVE SSE',
@@ -214,6 +216,8 @@ export const dict = {
     mapGlobal: 'Global',
     mapFocus: 'Focus',
     ipAddress: 'Public IP',
+    showIpLabel: 'Show public IP addresses on dashboard',
+    showIpHint: 'When off, node IPs are hidden from the UI and public APIs',
   },
 } as const;
 

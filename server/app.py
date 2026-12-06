@@ -200,10 +200,19 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                 if not self._require_admin():
                     return
                 cfg = ctx.db.get_config()
+                snap = ctx.db.get_snapshot(include_ip=True)
+                server_ips = {
+                    s["id"]: {
+                        "ipv4": s["geo"].get("public_ipv4", ""),
+                        "ipv6": s["geo"].get("public_ipv6", ""),
+                    }
+                    for s in snap["servers"]
+                }
                 self._send_json(
                     HTTPStatus.OK,
                     {
                         "agent_token": ctx.settings.agent_token,
+                        "server_ips": server_ips,
                         **cfg,
                     },
                 )

@@ -196,6 +196,7 @@ class TelemetryDB:
                 "site_title": site_title,
                 "site_subtitle": site_subtitle,
                 "probe_targets": probe_targets,
+                "show_ip": "1",
             }
             for k, v in defaults.items():
                 self._conn.execute(
@@ -259,6 +260,7 @@ class TelemetryDB:
                 "site_subtitle": cfg.get("site_subtitle", "Orbital Fleet Telemetry"),
                 "probe_targets_raw": raw_targets,
                 "probe_targets": parse_probe_targets(raw_targets),
+                "show_ip": cfg.get("show_ip", "1") == "1",
             }
 
     def update_config(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -275,6 +277,12 @@ class TelemetryDB:
                             "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
                             (key, val),
                         )
+            if "show_ip" in payload:
+                show_val = "1" if bool(payload["show_ip"]) else "0"
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
+                    ("show_ip", show_val),
+                )
             self._conn.commit()
         return self.get_config()
 
@@ -552,7 +560,13 @@ class TelemetryDB:
         self._conn.execute("DELETE FROM latency_history WHERE ts < ?", (cutoff,))
         self._conn.commit()
 
-    def _build_server_dto(self, row: sqlite3.Row, now: float, targets_order: list[str]) -> dict[str, Any]:
+    def _build_server_dto(
+        self,
+        row: sqlite3.Row,
+        now: float,
+        targets_order: list[str],
+        include_ip: bool = True,
+    ) -> dict[str, Any]:
         sid = row["id"]
         online = (now - float(row["last_seen"] or 0.0)) <= ONLINE_TIMEOUT_SEC
         try:
@@ -613,8 +627,8 @@ class TelemetryDB:
                 "asn": row["asn"] or "",
                 "lat": row["lat"],
                 "lon": row["lon"],
-                "public_ipv4": row["public_ipv4"],
-                "public_ipv6": row["public_ipv6"],
+                "public_ipv4": row["public_ipv4"] if include_ip else "",
+                "public_ipv6": row["public_ipv6"] if include_ip else "",
             },
             "system": {
                 "os_name": row["os_name"],
@@ -637,15 +651,16 @@ class TelemetryDB:
             "latency": latency_summary,
         }
 
-    def get_snapshot(self) -> dict[str, Any]:
+    def get_snapshot(self, include_ip: bool | None = None) -> dict[str, Any]:
         now = time.time()
         with self._lock:
             cfg = self.get_config()
+            show_ip = cfg["show_ip"] if include_ip is None else include_ip
             target_names = [t["name"] for t in cfg["probe_targets"]]
             rows = self._conn.execute(
                 "SELECT * FROM servers ORDER BY sort_order ASC, name ASC, id ASC"
             ).fetchall()
-            servers = [self._build_server_dto(r, now, target_names) for r in rows]
+            servers = [self._build_server_dto(r, now, target_names, include_ip=show_ip) for r in rows]
             online_count = sum(1 for s in servers if s["online"])
             self._maybe_record_fleet_bucket(now)
             return {
@@ -656,15 +671,16 @@ class TelemetryDB:
                 "servers": servers,
             }
 
-    def get_server(self, server_id: str) -> dict[str, Any] | None:
+    def get_server(self, server_id: str, include_ip: bool | None = None) -> dict[str, Any] | None:
         now = time.time()
         with self._lock:
             cfg = self.get_config()
+            show_ip = cfg["show_ip"] if include_ip is None else include_ip
             target_names = [t["name"] for t in cfg["probe_targets"]]
             row = self._conn.execute("SELECT * FROM servers WHERE id = ?", (server_id,)).fetchone()
             if not row:
                 return None
-            return self._build_server_dto(row, now, target_names)
+            return self._build_server_dto(row, now, target_names, include_ip=show_ip)
 
     def update_server_meta(self, server_id: str, payload: dict[str, Any]) -> dict[str, Any] | None:
         with self._lock:

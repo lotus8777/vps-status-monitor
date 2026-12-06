@@ -58,6 +58,7 @@ export function App() {
     site_subtitle: 'Orbital Fleet Telemetry',
     probe_targets_raw: '',
     probe_targets: [],
+    show_ip: true,
   });
   const [snapshot, setSnapshot] = useState<FleetSnapshot>({
     server_time: 0,

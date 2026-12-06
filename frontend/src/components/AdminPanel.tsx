@@ -30,6 +30,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [siteTitle, setSiteTitle] = useState(config.site_title);
   const [siteSubtitle, setSiteSubtitle] = useState(config.site_subtitle);
   const [probeTargets, setProbeTargets] = useState(config.probe_targets_raw);
+  const [showIp, setShowIp] = useState(config.show_ip ?? true);
+  const [serverIps, setServerIps] = useState<Record<string, { ipv4: string; ipv6: string }>>({});
   const [notice, setNotice] = useState('');
   const [copied, setCopied] = useState(false);
 
@@ -83,6 +85,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         setSiteTitle(data.site_title || '');
         setSiteSubtitle(data.site_subtitle || '');
         setProbeTargets(data.probe_targets_raw || '');
+        setShowIp(data.show_ip !== false);
+        setServerIps(data.server_ips || {});
       })
       .catch(() => {});
   }, [token]);
@@ -127,11 +131,13 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         site_title: siteTitle,
         site_subtitle: siteSubtitle,
         probe_targets: probeTargets,
+        show_ip: showIp,
       }),
     });
     if (res.ok) {
       const cfg = (await res.json()) as SiteConfig;
       onConfigUpdated(cfg);
+      onRefreshServers();
       setNotice('Saved configuration');
       setTimeout(() => setNotice(''), 2500);
     }
@@ -268,6 +274,18 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   className="w-full h-9 px-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] font-mono-num text-[var(--text-primary)]"
                 />
               </label>
+              <label className="sm:col-span-2 flex items-center justify-between gap-3 p-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/60 cursor-pointer">
+                <div>
+                  <div className="font-medium text-[var(--text-primary)]">{tr.showIpLabel}</div>
+                  <div className="text-[11px] text-[var(--text-muted)] mt-0.5">{tr.showIpHint}</div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={showIp}
+                  onChange={(e) => setShowIp(e.target.checked)}
+                  className="accent-cyan-400 w-4 h-4 shrink-0"
+                />
+              </label>
             </div>
             <button
               type="submit"
@@ -303,7 +321,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                       <div className="flex items-center gap-2 font-mono-num">
                         <span className="font-semibold text-[var(--text-primary)]">{s.id}</span>
                         <span className="text-[11px] text-[var(--text-muted)]">
-                          {s.geo.public_ipv4} · {s.geo.asn || s.geo.isp}
+                          {[serverIps[s.id]?.ipv4 || s.geo.public_ipv4, s.geo.asn || s.geo.isp]
+                            .filter(Boolean)
+                            .join(' · ')}
                         </span>
                       </div>
                       <div className="flex items-center gap-1.5">
