@@ -151,6 +151,23 @@ export type SortKey = 'default' | 'name' | 'cpu' | 'memory' | 'disk' | 'speed' |
 export type TopStatMode = 'cpu' | 'memory' | 'net';
 export type LatencyDisplayStyle = 'blocks' | 'values';
 
+export interface SSOUser {
+  id: number;
+  username: string;
+  email: string;
+  display_name: string;
+  role: 'admin' | 'user';
+}
+
+export interface NodeToken {
+  token: string;
+  node_id: string;
+  owner_user_id: number;
+  owner_username: string;
+  label: string;
+  created_at: number;
+}
+
 export interface DisplaySettings {
   theme: ThemeMode;
   lang: LangMode;

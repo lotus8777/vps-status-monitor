@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { DisplaySettings, FleetSnapshot, ServerNode, SiteConfig, SortKey } from './types';
+import { DisplaySettings, FleetSnapshot, ServerNode, SiteConfig, SortKey, SSOUser } from './types';
 import { t } from './utils/i18n';
 import { pct } from './utils/format';
 import { Header } from './components/Header';
@@ -10,6 +10,7 @@ import { ServerTable } from './components/ServerTable';
 import { ServerDetail } from './components/ServerDetail';
 import { SettingsDrawer } from './components/SettingsDrawer';
 import { AdminPanel } from './components/AdminPanel';
+import { JoinNodesPanel } from './components/JoinNodesPanel';
 
 const SETTINGS_KEY = 'vps_pulse_display_settings_v1';
 
@@ -35,10 +36,13 @@ function loadSettings(): DisplaySettings {
   }
 }
 
-function parseHash(): { view: 'overview' | 'detail' | 'admin'; id?: string; tab: 'resources' | 'latency' } {
+function parseHash(): { view: 'overview' | 'detail' | 'admin' | 'join'; id?: string; tab: 'resources' | 'latency' } {
   const raw = window.location.hash || '#/';
   if (raw.startsWith('#/admin')) {
     return { view: 'admin', tab: 'resources' };
+  }
+  if (raw.startsWith('#/join')) {
+    return { view: 'join', tab: 'resources' };
   }
   const match = raw.match(/^#\/server\/([^?]+)(?:\?(.*))?$/);
   if (match) {
@@ -68,6 +72,8 @@ export function App() {
     servers: [],
   });
   const [streamState, setStreamState] = useState<'live' | 'polling' | 'reconnecting'>('polling');
+  const [ssoUser, setSsoUser] = useState<SSOUser | null>(null);
+  const [authUrl, setAuthUrl] = useState<string>('');
 
   const [selectedRegion, setSelectedRegion] = useState('ALL');
   const [selectedGroup, setSelectedGroup] = useState('ALL');
@@ -132,6 +138,16 @@ export function App() {
         if (cfg) {
           setConfig(cfg);
           document.title = `${cfg.site_title} · ${cfg.site_subtitle}`;
+        }
+      })
+      .catch(() => {});
+
+    fetch('./api/me')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (data) {
+          setSsoUser(data.user || null);
+          setAuthUrl(data.auth_url || '');
         }
       })
       .catch(() => {});
@@ -269,6 +285,8 @@ export function App() {
         totalCount={snapshot.total_count}
         streamState={streamState}
         settings={settings}
+        ssoUser={ssoUser}
+        authUrl={authUrl}
         onUpdateSettings={updateSettings}
         onOpenSettings={() => setSettingsOpen(true)}
         onNavigate={navigate}
@@ -279,9 +297,17 @@ export function App() {
           <AdminPanel
             servers={snapshot.servers}
             config={config}
+            ssoUser={ssoUser}
             lang={settings.lang}
             onConfigUpdated={(cfg) => setConfig(cfg)}
             onRefreshServers={fetchSnapshot}
+            onBack={() => navigate('#/')}
+          />
+        ) : route.view === 'join' ? (
+          <JoinNodesPanel
+            ssoUser={ssoUser}
+            authUrl={authUrl}
+            lang={settings.lang}
             onBack={() => navigate('#/')}
           />
         ) : route.view === 'detail' && activeServer ? (

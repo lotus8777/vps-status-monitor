@@ -1,6 +1,6 @@
 import React from 'react';
-import { SlidersHorizontal, Shield, Sun, Moon, Monitor, Radio, Languages } from 'lucide-react';
-import { DisplaySettings, SiteConfig } from '../types';
+import { SlidersHorizontal, Shield, Sun, Moon, Monitor, Radio, Languages, User, PlusCircle, LogIn } from 'lucide-react';
+import { DisplaySettings, SiteConfig, SSOUser } from '../types';
 import { t } from '../utils/i18n';
 
 interface HeaderProps {
@@ -9,6 +9,8 @@ interface HeaderProps {
   totalCount: number;
   streamState: 'live' | 'polling' | 'reconnecting';
   settings: DisplaySettings;
+  ssoUser: SSOUser | null;
+  authUrl: string;
   onUpdateSettings: (patch: Partial<DisplaySettings>) => void;
   onOpenSettings: () => void;
   onNavigate: (hash: string) => void;
@@ -20,6 +22,8 @@ export const Header: React.FC<HeaderProps> = ({
   totalCount,
   streamState,
   settings,
+  ssoUser,
+  authUrl,
   onUpdateSettings,
   onOpenSettings,
   onNavigate,
@@ -109,6 +113,33 @@ export const Header: React.FC<HeaderProps> = ({
           >
             <SlidersHorizontal className="w-4 h-4" />
           </button>
+
+          <button
+            onClick={() => onNavigate('#/join')}
+            className="inline-flex items-center gap-1.5 h-9 px-2.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:border-cyan-400/50 text-xs font-medium text-[var(--text-secondary)] cursor-pointer transition-colors"
+          >
+            <PlusCircle className="w-3.5 h-3.5 text-emerald-400" />
+            <span className="hidden md:inline">{tr.joinNodes}</span>
+          </button>
+
+          {ssoUser ? (
+            <a
+              href={authUrl || '#/'}
+              className="inline-flex items-center gap-1.5 h-9 px-2.5 rounded-lg border border-cyan-400/35 bg-cyan-500/10 text-xs font-mono-num text-cyan-300 hover:bg-cyan-500/20 transition-colors"
+              title={tr.accountHub}
+            >
+              <User className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">{ssoUser.username}</span>
+            </a>
+          ) : authUrl ? (
+            <a
+              href={`${authUrl}/#/login?return_to=${encodeURIComponent(window.location.href)}`}
+              className="inline-flex items-center gap-1.5 h-9 px-3 rounded-lg border border-cyan-400/40 bg-cyan-500/15 hover:bg-cyan-500/25 text-xs font-medium text-cyan-300 transition-colors"
+            >
+              <LogIn className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">{tr.ssoLogin}</span>
+            </a>
+          ) : null}
 
           <button
             onClick={() => onNavigate('#/admin')}

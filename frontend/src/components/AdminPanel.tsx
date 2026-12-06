@@ -1,11 +1,12 @@
 import React, { useEffect, useState } from 'react';
 import { ArrowLeft, Check, Copy, LogOut, Save, Shield, Trash2 } from 'lucide-react';
-import { LangMode, ServerNode, SiteConfig } from '../types';
+import { LangMode, ServerNode, SiteConfig, SSOUser } from '../types';
 import { t } from '../utils/i18n';
 
 interface AdminPanelProps {
   servers: ServerNode[];
   config: SiteConfig;
+  ssoUser: SSOUser | null;
   lang: LangMode;
   onConfigUpdated: (cfg: SiteConfig) => void;
   onRefreshServers: () => void;
@@ -17,6 +18,7 @@ const SESSION_KEY = 'vps_pulse_admin_token';
 export const AdminPanel: React.FC<AdminPanelProps> = ({
   servers,
   config,
+  ssoUser,
   lang,
   onConfigUpdated,
   onRefreshServers,
@@ -24,6 +26,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 }) => {
   const tr = t(lang);
   const [token, setToken] = useState<string>(() => sessionStorage.getItem(SESSION_KEY) || '');
+  const isSsoAdmin = ssoUser?.role === 'admin';
+  const hasAuth = Boolean(token) || isSsoAdmin;
   const [password, setPassword] = useState('');
   const [authError, setAuthError] = useState('');
   const [agentToken, setAgentToken] = useState('');
@@ -69,8 +73,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   }, [servers]);
 
   useEffect(() => {
-    if (!token) return;
-    fetch('./api/admin/info', { headers: { Authorization: `Bearer ${token}` } })
+    if (!hasAuth) return;
+    const headers: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
+    fetch('./api/admin/info', { headers })
       .then((r) => {
         if (r.status === 401) {
           sessionStorage.removeItem(SESSION_KEY);
@@ -89,7 +94,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         setServerIps(data.server_ips || {});
       })
       .catch(() => {});
-  }, [token]);
+  }, [hasAuth, token]);
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -122,11 +127,18 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     setToken('');
   };
 
+  const authHeaders = (jsonBody = false): Record<string, string> => {
+    const h: Record<string, string> = {};
+    if (jsonBody) h['Content-Type'] = 'application/json';
+    if (token) h['Authorization'] = `Bearer ${token}`;
+    return h;
+  };
+
   const handleSaveConfig = async (e: React.FormEvent) => {
     e.preventDefault();
     const res = await fetch('./api/admin/config', {
       method: 'PUT',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      headers: authHeaders(true),
       body: JSON.stringify({
         site_title: siteTitle,
         site_subtitle: siteSubtitle,
@@ -148,7 +160,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     if (!item) return;
     const res = await fetch('./api/admin/server', {
       method: 'PUT',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      headers: authHeaders(true),
       body: JSON.stringify({ id, ...item, custom_name: true }),
     });
     if (res.ok) {
@@ -161,7 +173,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const handleDeleteNode = async (id: string) => {
     const res = await fetch(`./api/admin/server?id=${encodeURIComponent(id)}`, {
       method: 'DELETE',
-      headers: { Authorization: `Bearer ${token}` },
+      headers: authHeaders(false),
     });
     if (res.ok) {
       onRefreshServers();
@@ -195,7 +207,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         )}
       </div>
 
-      {!token ? (
+      {!hasAuth ? (
         <form onSubmit={handleLogin} className="orbital-card rounded-2xl p-6 max-w-md mx-auto space-y-4">
           <div className="flex items-center gap-2 text-base font-display font-semibold text-[var(--text-primary)]">
             <Shield className="w-5 h-5 text-cyan-400" />

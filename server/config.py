@@ -100,6 +100,8 @@ class Settings:
     site_title: str
     site_subtitle: str
     default_probe_targets: str
+    auth_verify_url: str = ""
+    auth_public_url: str = ""
     generated_token_notice: bool = False
     generated_password_notice: bool = False
 
@@ -145,6 +147,8 @@ def load_settings() -> Settings:
             "CT=gd.189.cn:443,CU=www.10010.com:443,CM=www.10086.cn:443,CF=1.1.1.1:443",
         ).strip()
     )
+    auth_verify_url = os.environ.get("AUTH_VERIFY_URL", "").strip()
+    auth_public_url = os.environ.get("AUTH_PUBLIC_URL", "").strip().rstrip("/")
 
     return Settings(
         host=host,
@@ -157,6 +161,8 @@ def load_settings() -> Settings:
         site_title=site_title,
         site_subtitle=site_subtitle,
         default_probe_targets=default_probe_targets,
+        auth_verify_url=auth_verify_url,
+        auth_public_url=auth_public_url,
         generated_token_notice=generated_token,
         generated_password_notice=generated_pw,
     )

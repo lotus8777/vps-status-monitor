@@ -15,6 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
+import urllib.request
 
 from server.config import Settings, load_settings, verify_password
 from server.db import TelemetryDB
@@ -136,12 +137,34 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                 return auth[7:].strip()
             return None
 
+        def _get_sso_user(self) -> dict[str, Any] | None:
+            verify_url = ctx.settings.auth_verify_url
+            if not verify_url:
+                return None
+            cookie = self.headers.get("Cookie", "")
+            if not cookie:
+                return None
+            try:
+                req = urllib.request.Request(verify_url, headers={"Cookie": cookie})
+                with urllib.request.urlopen(req, timeout=1.5) as resp:
+                    if resp.status != 200:
+                        return None
+                    data = json.loads(resp.read().decode("utf-8"))
+                    if data.get("authenticated") and isinstance(data.get("user"), dict):
+                        return data["user"]
+            except Exception:
+                pass
+            return None
+
         def _require_admin(self) -> bool:
             token = self._bearer_token()
-            if not ctx.sessions.verify(token):
-                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized"})
-                return False
-            return True
+            if ctx.sessions.verify(token):
+                return True
+            sso_user = self._get_sso_user()
+            if sso_user and sso_user.get("role") == "admin":
+                return True
+            self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized"})
+            return False
 
         def do_OPTIONS(self) -> None:
             self._send_bytes(
@@ -162,6 +185,28 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
 
             if path == "/api/config":
                 self._send_json(HTTPStatus.OK, ctx.db.get_config())
+                return
+
+            if path == "/api/me":
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "user": self._get_sso_user(),
+                        "auth_url": ctx.settings.auth_public_url,
+                    },
+                )
+                return
+
+            if path == "/api/nodes/tokens":
+                sso_user = self._get_sso_user()
+                if sso_user:
+                    owner_filter = None if sso_user.get("role") == "admin" else int(sso_user["id"])
+                    self._send_json(HTTPStatus.OK, {"tokens": ctx.db.list_node_tokens(owner_filter)})
+                    return
+                if ctx.sessions.verify(self._bearer_token()):
+                    self._send_json(HTTPStatus.OK, {"tokens": ctx.db.list_node_tokens(None)})
+                    return
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Sign in required"})
                 return
 
             if path == "/api/servers":
@@ -213,6 +258,7 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                     {
                         "agent_token": ctx.settings.agent_token,
                         "server_ips": server_ips,
+                        "node_tokens": ctx.db.list_node_tokens(None),
                         **cfg,
                     },
                 )
@@ -237,16 +283,59 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
 
             if path == "/api/report":
                 token = self._bearer_token()
-                if not token or not hmac.compare_digest(token, ctx.settings.agent_token):
-                    self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Invalid agent token"})
+                if not token:
+                    self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Missing agent token"})
                     return
                 try:
                     payload = self._read_json(max_bytes=512 * 1024)
-                    res = ctx.db.ingest_report(payload)
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                    return
+
+                owner_username = ""
+                if not hmac.compare_digest(token, ctx.settings.agent_token):
+                    node_id = str(payload.get("id") or payload.get("hostname") or "").strip()
+                    ok, reason, tok_row = ctx.db.verify_node_token(token, node_id)
+                    if not ok:
+                        status = HTTPStatus.FORBIDDEN if reason == "forbidden" else HTTPStatus.UNAUTHORIZED
+                        msg = "Token is bound to another node_id" if reason == "forbidden" else "Invalid agent token"
+                        self._send_json(status, {"error": msg})
+                        return
+                    owner_username = str((tok_row or {}).get("owner_username") or "")
+
+                try:
+                    res = ctx.db.ingest_report(payload, owner_username=owner_username)
                 except ValueError as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                     return
                 self._send_json(HTTPStatus.OK, res)
+                return
+
+            if path == "/api/nodes/tokens":
+                sso_user = self._get_sso_user()
+                legacy_admin = ctx.sessions.verify(self._bearer_token())
+                if not sso_user and not legacy_admin:
+                    self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Sign in required"})
+                    return
+                try:
+                    payload = self._read_json(max_bytes=8192)
+                    uid = int(sso_user["id"]) if sso_user else 0
+                    uname = str(sso_user["username"]) if sso_user else "admin"
+                    is_adm = legacy_admin or (sso_user is not None and sso_user.get("role") == "admin")
+                    tok = ctx.db.create_node_token(
+                        node_id=str(payload.get("node_id") or ""),
+                        owner_user_id=uid,
+                        owner_username=uname,
+                        label=str(payload.get("label") or ""),
+                        is_admin=is_adm,
+                    )
+                except PermissionError as exc:
+                    self._send_json(HTTPStatus.FORBIDDEN, {"error": str(exc)})
+                    return
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                    return
+                self._send_json(HTTPStatus.OK, tok)
                 return
 
             if path == "/api/admin/login":
@@ -309,6 +398,18 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
         def do_DELETE(self) -> None:
             parsed = urlparse(self.path)
             qs = parse_qs(parsed.query)
+            if parsed.path == "/api/nodes/tokens":
+                sso_user = self._get_sso_user()
+                legacy_admin = ctx.sessions.verify(self._bearer_token())
+                if not sso_user and not legacy_admin:
+                    self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Sign in required"})
+                    return
+                nid = (qs.get("node_id") or [""])[0].strip()
+                owner_filter = None if (legacy_admin or (sso_user and sso_user.get("role") == "admin")) else int(sso_user["id"])
+                ok = ctx.db.revoke_node_token(nid, owner_filter)
+                self._send_json(HTTPStatus.OK if ok else HTTPStatus.NOT_FOUND, {"ok": ok})
+                return
+
             if parsed.path == "/api/admin/server":
                 if not self._require_admin():
                     return

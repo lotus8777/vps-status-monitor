@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import re
+import secrets
 import sqlite3
 import threading
 import time
@@ -190,6 +192,16 @@ class TelemetryDB:
                 );
                 CREATE INDEX IF NOT EXISTS idx_latency_server_ts
                     ON latency_history(server_id, ts);
+
+                CREATE TABLE IF NOT EXISTS node_tokens (
+                    token TEXT PRIMARY KEY,
+                    node_id TEXT UNIQUE NOT NULL,
+                    owner_user_id INTEGER DEFAULT 0,
+                    owner_username TEXT DEFAULT '',
+                    label TEXT DEFAULT '',
+                    created_at REAL DEFAULT 0,
+                    revoked INTEGER DEFAULT 0
+                );
                 """
             )
             defaults = {
@@ -211,6 +223,7 @@ class TelemetryDB:
                 ("asn", "TEXT DEFAULT ''"),
                 ("route_json", "TEXT DEFAULT '{}'"),
                 ("custom_route", "TEXT DEFAULT ''"),
+                ("owner_username", "TEXT DEFAULT ''"),
             ):
                 if col_name not in existing_cols:
                     self._conn.execute(f"ALTER TABLE servers ADD COLUMN {col_name} {col_def}")
@@ -286,7 +299,7 @@ class TelemetryDB:
             self._conn.commit()
         return self.get_config()
 
-    def ingest_report(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def ingest_report(self, payload: dict[str, Any], owner_username: str = "") -> dict[str, Any]:
         """Store live server report, update ring buffers, and persist periodically."""
         now = time.time()
         server_id = str(payload.get("id") or payload.get("hostname") or "").strip()
@@ -372,7 +385,9 @@ class TelemetryDB:
                         lat = ?, lon = ?, public_ipv4 = ?, public_ipv6 = ?,
                         os_name = ?, os_id = ?, kernel = ?, arch = ?,
                         cpu_model = ?, cpu_cores = ?, mem_total = ?, swap_total = ?,
-                        disk_total = ?, agent_version = ?, route_json = ?, last_seen = ?, latest_json = ?
+                        disk_total = ?, agent_version = ?, route_json = ?,
+                        owner_username = CASE WHEN ? != '' THEN ? ELSE owner_username END,
+                        last_seen = ?, latest_json = ?
                     WHERE id = ?
                     """,
                     (
@@ -401,6 +416,8 @@ class TelemetryDB:
                         int(system.get("disk_total") or latest_snapshot["disk_total"]),
                         str(system.get("agent_version") or "1.0.0"),
                         route_json,
+                        owner_username,
+                        owner_username,
                         now,
                         json.dumps(latest_snapshot, separators=(",", ":")),
                         server_id,
@@ -414,9 +431,9 @@ class TelemetryDB:
                         country, country_code, region, city, isp, asn, lat, lon,
                         public_ipv4, public_ipv6, os_name, os_id, kernel, arch,
                         cpu_model, cpu_cores, mem_total, swap_total, disk_total,
-                        agent_version, provider, route_json, custom_route, expiry, price,
-                        last_seen, first_seen, latest_json
-                    ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, '', '', '', ?, ?, ?)
+                        agent_version, provider, route_json, custom_route, owner_username,
+                        expiry, price, last_seen, first_seen, latest_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, '', ?, '', '', ?, ?, ?)
                     """,
                     (
                         server_id,
@@ -446,6 +463,7 @@ class TelemetryDB:
                         int(system.get("disk_total") or latest_snapshot["disk_total"]),
                         str(system.get("agent_version") or "1.0.0"),
                         route_json,
+                        owner_username,
                         now,
                         first_seen,
                         json.dumps(latest_snapshot, separators=(",", ":")),
@@ -731,6 +749,102 @@ class TelemetryDB:
             self._mem_metrics.pop(server_id, None)
             self._mem_latency.pop(server_id, None)
             self._last_persist_ts.pop(server_id, None)
+            return cur.rowcount > 0
+
+    def verify_node_token(self, token: str, node_id: str) -> tuple[bool, str, dict[str, Any] | None]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM node_tokens WHERE token = ? AND revoked = 0",
+                (token,),
+            ).fetchone()
+            if not row:
+                return False, "invalid", None
+            if row["node_id"] != node_id:
+                return False, "forbidden", dict(row)
+            return True, "ok", dict(row)
+
+    def create_node_token(
+        self,
+        node_id: str,
+        owner_user_id: int,
+        owner_username: str,
+        label: str = "",
+        is_admin: bool = False,
+    ) -> dict[str, Any]:
+        node_id = node_id.strip()
+        if not re.match(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{1,31}$", node_id):
+            raise ValueError("Node ID must be 2-32 chars (letters, digits, _ or -)")
+        with self._lock:
+            existing_srv = self._conn.execute(
+                "SELECT owner_username FROM servers WHERE id = ?",
+                (node_id,),
+            ).fetchone()
+            if existing_srv and not is_admin:
+                srv_owner = existing_srv["owner_username"] or ""
+                if srv_owner != owner_username:
+                    raise PermissionError("Node ID is already claimed")
+
+            existing_tok = self._conn.execute(
+                "SELECT * FROM node_tokens WHERE node_id = ?",
+                (node_id,),
+            ).fetchone()
+            if existing_tok:
+                if not is_admin and existing_tok["owner_username"] != owner_username:
+                    raise PermissionError("Node ID is already claimed")
+            elif not is_admin:
+                cnt = self._conn.execute(
+                    "SELECT COUNT(*) FROM node_tokens WHERE owner_user_id = ? AND revoked = 0",
+                    (owner_user_id,),
+                ).fetchone()[0]
+                if cnt >= 5:
+                    raise PermissionError("Max 5 active node tokens per user")
+
+            token = f"nt_{secrets.token_hex(20)}"
+            now = time.time()
+            self._conn.execute(
+                """
+                INSERT INTO node_tokens (token, node_id, owner_user_id, owner_username, label, created_at, revoked)
+                VALUES (?, ?, ?, ?, ?, ?, 0)
+                ON CONFLICT(node_id) DO UPDATE SET
+                    token = excluded.token,
+                    owner_user_id = excluded.owner_user_id,
+                    owner_username = excluded.owner_username,
+                    label = excluded.label,
+                    created_at = excluded.created_at,
+                    revoked = 0
+                """,
+                (token, node_id, owner_user_id, owner_username, label.strip()[:60], now),
+            )
+            self._conn.commit()
+            row = self._conn.execute("SELECT * FROM node_tokens WHERE node_id = ?", (node_id,)).fetchone()
+            return dict(row)
+
+    def list_node_tokens(self, owner_user_id: int | None = None) -> list[dict[str, Any]]:
+        with self._lock:
+            if owner_user_id is None:
+                rows = self._conn.execute(
+                    "SELECT * FROM node_tokens WHERE revoked = 0 ORDER BY created_at DESC"
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM node_tokens WHERE owner_user_id = ? AND revoked = 0 ORDER BY created_at DESC",
+                    (owner_user_id,),
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+    def revoke_node_token(self, node_id: str, owner_user_id: int | None = None) -> bool:
+        with self._lock:
+            if owner_user_id is None:
+                cur = self._conn.execute(
+                    "DELETE FROM node_tokens WHERE node_id = ?",
+                    (node_id.strip(),),
+                )
+            else:
+                cur = self._conn.execute(
+                    "DELETE FROM node_tokens WHERE node_id = ? AND owner_user_id = ?",
+                    (node_id.strip(), owner_user_id),
+                )
+            self._conn.commit()
             return cur.rowcount > 0
 
     def get_history(self, server_id: str, hours: float) -> dict[str, Any]:
