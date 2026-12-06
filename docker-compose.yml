@@ -1,0 +1,17 @@
+services:
+  vps-pulse:
+    build: .
+    container_name: vps-pulse
+    restart: unless-stopped
+    ports:
+      - "3080:3080"
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "3080"
+      DATA_DIR: "/app/data"
+      AGENT_TOKEN: "${AGENT_TOKEN:-change-this-agent-token}"
+      ADMIN_PASSWORD: "${ADMIN_PASSWORD:-change-this-admin-password}"
+      SITE_TITLE: "${SITE_TITLE:-VPS Pulse}"
+      SITE_SUBTITLE: "${SITE_SUBTITLE:-Orbital Fleet Telemetry}"
+    volumes:
+      - ./data:/app/data

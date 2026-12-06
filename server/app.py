@@ -1,0 +1,440 @@
+"""Pure Python 3 stdlib HTTP/SSE server for VPS Pulse."""
+
+from __future__ import annotations
+
+import hmac
+import json
+import mimetypes
+import secrets
+import signal
+import sys
+import threading
+import time
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, urlparse
+
+from server.config import Settings, load_settings, verify_password
+from server.db import TelemetryDB
+
+
+MAX_SSE_CLIENTS = 64
+SESSION_TTL_SEC = 24 * 3600.0
+
+
+class SessionStore:
+    """In-memory admin session token store."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._tokens: dict[str, float] = {}
+
+    def issue(self) -> str:
+        token = secrets.token_urlsafe(32)
+        with self._lock:
+            self._cleanup()
+            self._tokens[token] = time.time() + SESSION_TTL_SEC
+        return token
+
+    def verify(self, token: str | None) -> bool:
+        if not token:
+            return False
+        now = time.time()
+        with self._lock:
+            self._cleanup(now)
+            exp = self._tokens.get(token)
+            return exp is not None and exp > now
+
+    def revoke(self, token: str | None) -> None:
+        if not token:
+            return
+        with self._lock:
+            self._tokens.pop(token, None)
+
+    def _cleanup(self, now: float | None = None) -> None:
+        now = now or time.time()
+        expired = [k for k, v in self._tokens.items() if v <= now]
+        for k in expired:
+            self._tokens.pop(k, None)
+
+
+class AppContext:
+    def __init__(self, settings: Settings, db: TelemetryDB) -> None:
+        self.settings = settings
+        self.db = db
+        self.sessions = SessionStore()
+        self._sse_lock = threading.Lock()
+        self._sse_clients = 0
+
+    def acquire_sse(self) -> bool:
+        with self._sse_lock:
+            if self._sse_clients >= MAX_SSE_CLIENTS:
+                return False
+            self._sse_clients += 1
+            return True
+
+    def release_sse(self) -> None:
+        with self._sse_lock:
+            self._sse_clients = max(0, self._sse_clients - 1)
+
+
+def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
+    mimetypes.init()
+    mimetypes.add_type("application/javascript", ".js")
+    mimetypes.add_type("application/javascript", ".mjs")
+    mimetypes.add_type("text/css", ".css")
+    mimetypes.add_type("image/svg+xml", ".svg")
+
+    class TelemetryHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args: Any) -> None:
+            # Suppress noisy per-request logs; print errors only
+            pass
+
+        def _send_bytes(
+            self,
+            status: int,
+            body: bytes,
+            content_type: str,
+            extra_headers: dict[str, str] | None = None,
+        ) -> None:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            if extra_headers:
+                for k, v in extra_headers.items():
+                    self.send_header(k, v)
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+
+        def _send_json(self, status: int, data: Any) -> None:
+            raw = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            self._send_bytes(status, raw, "application/json; charset=utf-8")
+
+        def _read_json(self, max_bytes: int = 1048576) -> dict[str, Any]:
+            length_str = self.headers.get("Content-Length", "0")
+            try:
+                length = int(length_str)
+            except ValueError:
+                raise ValueError("Invalid Content-Length")
+            if length <= 0 or length > max_bytes:
+                raise ValueError("Invalid body length")
+            raw = self.rfile.read(length)
+            data = json.loads(raw.decode("utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("JSON body must be an object")
+            return data
+
+        def _bearer_token(self) -> str | None:
+            auth = self.headers.get("Authorization", "")
+            if auth.lower().startswith("bearer "):
+                return auth[7:].strip()
+            return None
+
+        def _require_admin(self) -> bool:
+            token = self._bearer_token()
+            if not ctx.sessions.verify(token):
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized"})
+                return False
+            return True
+
+        def do_OPTIONS(self) -> None:
+            self._send_bytes(
+                HTTPStatus.NO_CONTENT,
+                b"",
+                "text/plain",
+                {
+                    "Access-Control-Allow-Origin": "*",
+                    "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
+                    "Access-Control-Allow-Headers": "Authorization, Content-Type",
+                },
+            )
+
+        def do_GET(self) -> None:
+            parsed = urlparse(self.path)
+            path = parsed.path
+            qs = parse_qs(parsed.query)
+
+            if path == "/api/config":
+                self._send_json(HTTPStatus.OK, ctx.db.get_config())
+                return
+
+            if path == "/api/servers":
+                self._send_json(HTTPStatus.OK, ctx.db.get_snapshot())
+                return
+
+            if path == "/api/server":
+                sid = (qs.get("id") or [""])[0].strip()
+                if not sid:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Missing id"})
+                    return
+                srv = ctx.db.get_server(sid)
+                if not srv:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "Server not found"})
+                    return
+                self._send_json(HTTPStatus.OK, srv)
+                return
+
+            if path == "/api/history":
+                sid = (qs.get("id") or [""])[0].strip()
+                if not sid:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Missing id"})
+                    return
+                try:
+                    hours = float((qs.get("hours") or ["1"])[0])
+                except ValueError:
+                    hours = 1.0
+                self._send_json(HTTPStatus.OK, ctx.db.get_history(sid, hours))
+                return
+
+            if path == "/api/stream":
+                self._handle_sse()
+                return
+
+            if path == "/api/admin/info":
+                if not self._require_admin():
+                    return
+                cfg = ctx.db.get_config()
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "agent_token": ctx.settings.agent_token,
+                        **cfg,
+                    },
+                )
+                return
+
+            if path == "/install-agent.sh":
+                self._serve_file(ctx.settings.agent_dir / "install.sh", "text/x-shellscript; charset=utf-8")
+                return
+
+            if path == "/agent/agent.py":
+                self._serve_file(ctx.settings.agent_dir / "agent.py", "text/x-python; charset=utf-8")
+                return
+
+            self._serve_static(path)
+
+        def do_HEAD(self) -> None:
+            self.do_GET()
+
+        def do_POST(self) -> None:
+            parsed = urlparse(self.path)
+            path = parsed.path
+
+            if path == "/api/report":
+                token = self._bearer_token()
+                if not token or not hmac.compare_digest(token, ctx.settings.agent_token):
+                    self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Invalid agent token"})
+                    return
+                try:
+                    payload = self._read_json(max_bytes=512 * 1024)
+                    res = ctx.db.ingest_report(payload)
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                    return
+                self._send_json(HTTPStatus.OK, res)
+                return
+
+            if path == "/api/admin/login":
+                try:
+                    payload = self._read_json(max_bytes=8192)
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                    return
+                pw = str(payload.get("password") or "")
+                if not verify_password(pw, ctx.settings.admin_password_hash):
+                    self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Invalid password"})
+                    return
+                token = ctx.sessions.issue()
+                self._send_json(HTTPStatus.OK, {"token": token})
+                return
+
+            if path == "/api/admin/logout":
+                ctx.sessions.revoke(self._bearer_token())
+                self._send_json(HTTPStatus.OK, {"ok": True})
+                return
+
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
+
+        def do_PUT(self) -> None:
+            parsed = urlparse(self.path)
+            path = parsed.path
+            if path == "/api/admin/server":
+                if not self._require_admin():
+                    return
+                try:
+                    payload = self._read_json(max_bytes=65536)
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                    return
+                sid = str(payload.get("id") or "").strip()
+                if not sid:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Missing id"})
+                    return
+                updated = ctx.db.update_server_meta(sid, payload)
+                if not updated:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "Server not found"})
+                    return
+                self._send_json(HTTPStatus.OK, updated)
+                return
+
+            if path == "/api/admin/config":
+                if not self._require_admin():
+                    return
+                try:
+                    payload = self._read_json(max_bytes=65536)
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                    return
+                cfg = ctx.db.update_config(payload)
+                self._send_json(HTTPStatus.OK, cfg)
+                return
+
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
+
+        def do_DELETE(self) -> None:
+            parsed = urlparse(self.path)
+            qs = parse_qs(parsed.query)
+            if parsed.path == "/api/admin/server":
+                if not self._require_admin():
+                    return
+                sid = (qs.get("id") or [""])[0].strip()
+                if not sid:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Missing id"})
+                    return
+                deleted = ctx.db.delete_server(sid)
+                if not deleted:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "Server not found"})
+                    return
+                self._send_json(HTTPStatus.OK, {"ok": True})
+                return
+
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
+
+        def _handle_sse(self) -> None:
+            if not ctx.acquire_sse():
+                self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "Too many SSE subscribers"})
+                return
+            try:
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("X-Accel-Buffering", "no")
+                self.send_header("Connection", "close")
+                self.end_headers()
+
+                last_ping = time.monotonic()
+                while True:
+                    snap = ctx.db.get_snapshot()
+                    payload = json.dumps(snap, ensure_ascii=False, separators=(",", ":"))
+                    msg = f"event: snapshot\ndata: {payload}\n\n".encode("utf-8")
+                    self.wfile.write(msg)
+                    now_mono = time.monotonic()
+                    if now_mono - last_ping >= 15.0:
+                        self.wfile.write(b": ping\n\n")
+                        last_ping = now_mono
+                    self.wfile.flush()
+                    time.sleep(2.0)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                pass
+            finally:
+                ctx.release_sse()
+
+        def _serve_file(self, file_path: Path, content_type: str | None = None) -> None:
+            if not file_path.is_file():
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "File not found"})
+                return
+            data = file_path.read_bytes()
+            ctype = content_type or (mimetypes.guess_type(str(file_path))[0] or "application/octet-stream")
+            headers = {}
+            if "/assets/" in file_path.as_posix():
+                headers["Cache-Control"] = "public, max-age=31536000, immutable"
+            else:
+                headers["Cache-Control"] = "no-cache"
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            for k, v in headers.items():
+                self.send_header(k, v)
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(data)
+
+        def _serve_static(self, req_path: str) -> None:
+            static_root = ctx.settings.static_dir
+            if not static_root.is_dir():
+                self._send_bytes(
+                    HTTPStatus.OK,
+                    b"<h1>VPS Pulse Backend Running</h1><p>Frontend dist not built yet.</p>",
+                    "text/html; charset=utf-8",
+                )
+                return
+
+            rel = req_path.lstrip("/")
+            if not rel:
+                rel = "index.html"
+            candidate = (static_root / rel).resolve()
+            if static_root not in candidate.parents and candidate != static_root:
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "Forbidden"})
+                return
+
+            if candidate.is_file():
+                self._serve_file(candidate)
+                return
+
+            # SPA fallback for non-API routes
+            index_file = static_root / "index.html"
+            if index_file.is_file() and not rel.startswith("api/"):
+                self._serve_file(index_file, "text/html; charset=utf-8")
+                return
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
+
+    return TelemetryHandler
+
+
+class PulseHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def main() -> None:
+    settings = load_settings()
+    db = TelemetryDB(
+        data_dir=settings.data_dir,
+        site_title=settings.site_title,
+        site_subtitle=settings.site_subtitle,
+        probe_targets=settings.default_probe_targets,
+    )
+    ctx = AppContext(settings, db)
+    server = PulseHTTPServer((settings.host, settings.port), make_handler(ctx))
+
+    print(
+        f"[vps-pulse] listening on http://{settings.host}:{settings.port} "
+        f"(data={settings.data_dir}, static={settings.static_dir})",
+        flush=True,
+    )
+    if settings.generated_token_notice:
+        print(f"[vps-pulse] generated runtime AGENT_TOKEN={settings.agent_token}", flush=True)
+    if settings.generated_password_notice:
+        print("[vps-pulse] ADMIN_PASSWORD not set in env; generated temporary runtime password.", flush=True)
+
+    def _shutdown(signum: int, _frame: Any) -> None:
+        print(f"[vps-pulse] shutting down (signal {signum})...", flush=True)
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _shutdown)
+    signal.signal(signal.SIGINT, _shutdown)
+
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()

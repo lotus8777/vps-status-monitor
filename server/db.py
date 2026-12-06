@@ -1,0 +1,789 @@
+"""Thread-safe SQLite storage and in-memory live telemetry buffers."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+import time
+from collections import defaultdict, deque
+from pathlib import Path
+from typing import Any
+
+
+ONLINE_TIMEOUT_SEC = 15.0
+PERSIST_INTERVAL_SEC = 10.0
+PRUNE_INTERVAL_SEC = 3600.0
+RETENTION_SEC = 48 * 3600.0
+RING_MAX_POINTS = 320
+
+
+def derive_auto_location(
+    server_id: str,
+    alias: str,
+    hostname: str,
+    geo: dict[str, Any],
+) -> tuple[str, str]:
+    """Derive human-friendly node name and region group from IP geolocation."""
+    cc = str(geo.get("country_code") or "").upper().strip()
+    country = str(geo.get("country") or "").strip()
+    city = str(geo.get("city") or "").strip()
+    lon = geo.get("lon")
+
+    if cc and city:
+        name = f"{cc} · {city}"
+    elif city:
+        name = city
+    elif country:
+        name = country
+    elif alias:
+        name = alias
+    elif hostname:
+        name = hostname
+    else:
+        name = server_id
+
+    if cc == "US" and isinstance(lon, (int, float)):
+        group_name = "US West" if lon < -100.0 else "US East"
+    elif country:
+        group_name = country
+    elif cc:
+        group_name = cc
+    else:
+        group_name = "Default"
+
+    return name, group_name
+
+
+def parse_probe_targets(raw: str) -> list[dict[str, Any]]:
+    """Parse 'CT=host:port,CU=host:port' string into structured list."""
+    targets: list[dict[str, Any]] = []
+    for item in (raw or "").split(","):
+        item = item.strip()
+        if not item or "=" not in item:
+            continue
+        label, endpoint = item.split("=", 1)
+        label = label.strip()
+        endpoint = endpoint.strip()
+        if not label or ":" not in endpoint:
+            continue
+        host, port_str = endpoint.rsplit(":", 1)
+        try:
+            port = int(port_str)
+        except ValueError:
+            continue
+        targets.append({"name": label, "host": host.strip(), "port": port})
+    return targets
+
+
+class TelemetryDB:
+    """Thread-safe SQLite store paired with 2s in-memory telemetry ring buffers."""
+
+    def __init__(self, data_dir: Path, site_title: str, site_subtitle: str, probe_targets: str) -> None:
+        self.data_dir = data_dir
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.db_path = self.data_dir / "telemetry.db"
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA journal_mode=WAL;")
+        self._conn.execute("PRAGMA synchronous=NORMAL;")
+        self._conn.execute("PRAGMA busy_timeout=5000;")
+
+        self._mem_metrics: dict[str, deque[dict[str, Any]]] = defaultdict(
+            lambda: deque(maxlen=RING_MAX_POINTS)
+        )
+        self._mem_latency: dict[str, dict[str, deque[dict[str, Any]]]] = defaultdict(
+            lambda: defaultdict(lambda: deque(maxlen=60))
+        )
+        self._fleet_history: deque[dict[str, Any]] = deque(maxlen=RING_MAX_POINTS)
+        self._last_persist_ts: dict[str, float] = {}
+        self._last_latency_batch_ts: dict[str, float] = {}
+        self._last_fleet_bucket: int = 0
+        self._last_prune_ts: float = time.time()
+
+        self._init_schema(site_title, site_subtitle, probe_targets)
+        self._warm_buffers()
+
+    def _init_schema(self, site_title: str, site_subtitle: str, probe_targets: str) -> None:
+        with self._lock:
+            self._conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS servers (
+                    id TEXT PRIMARY KEY,
+                    hostname TEXT DEFAULT '',
+                    alias TEXT DEFAULT '',
+                    name TEXT DEFAULT '',
+                    custom_name INTEGER DEFAULT 0,
+                    group_name TEXT DEFAULT 'Default',
+                    sort_order INTEGER DEFAULT 0,
+                    country TEXT DEFAULT '',
+                    country_code TEXT DEFAULT '',
+                    region TEXT DEFAULT '',
+                    city TEXT DEFAULT '',
+                    isp TEXT DEFAULT '',
+                    lat REAL DEFAULT 0,
+                    lon REAL DEFAULT 0,
+                    public_ipv4 TEXT DEFAULT '',
+                    public_ipv6 TEXT DEFAULT '',
+                    os_name TEXT DEFAULT '',
+                    os_id TEXT DEFAULT '',
+                    kernel TEXT DEFAULT '',
+                    arch TEXT DEFAULT '',
+                    cpu_model TEXT DEFAULT '',
+                    cpu_cores INTEGER DEFAULT 0,
+                    mem_total INTEGER DEFAULT 0,
+                    swap_total INTEGER DEFAULT 0,
+                    disk_total INTEGER DEFAULT 0,
+                    agent_version TEXT DEFAULT '',
+                    expiry TEXT DEFAULT '',
+                    price TEXT DEFAULT '',
+                    last_seen REAL DEFAULT 0,
+                    first_seen REAL DEFAULT 0,
+                    latest_json TEXT DEFAULT '{}'
+                );
+
+                CREATE TABLE IF NOT EXISTS metrics_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    server_id TEXT NOT NULL,
+                    ts REAL NOT NULL,
+                    cpu REAL DEFAULT 0,
+                    load1 REAL DEFAULT 0,
+                    load5 REAL DEFAULT 0,
+                    load15 REAL DEFAULT 0,
+                    mem_used INTEGER DEFAULT 0,
+                    mem_total INTEGER DEFAULT 0,
+                    swap_used INTEGER DEFAULT 0,
+                    swap_total INTEGER DEFAULT 0,
+                    disk_used INTEGER DEFAULT 0,
+                    disk_total INTEGER DEFAULT 0,
+                    net_rx_speed REAL DEFAULT 0,
+                    net_tx_speed REAL DEFAULT 0,
+                    net_rx_total INTEGER DEFAULT 0,
+                    net_tx_total INTEGER DEFAULT 0,
+                    disk_read_speed REAL DEFAULT 0,
+                    disk_write_speed REAL DEFAULT 0,
+                    tcp_conns INTEGER DEFAULT 0,
+                    udp_conns INTEGER DEFAULT 0,
+                    processes INTEGER DEFAULT 0,
+                    uptime REAL DEFAULT 0
+                );
+                CREATE INDEX IF NOT EXISTS idx_metrics_server_ts
+                    ON metrics_history(server_id, ts);
+
+                CREATE TABLE IF NOT EXISTS latency_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    server_id TEXT NOT NULL,
+                    ts REAL NOT NULL,
+                    target TEXT NOT NULL,
+                    rtt_ms REAL DEFAULT 0,
+                    ok INTEGER DEFAULT 1
+                );
+                CREATE INDEX IF NOT EXISTS idx_latency_server_ts
+                    ON latency_history(server_id, ts);
+                """
+            )
+            defaults = {
+                "site_title": site_title,
+                "site_subtitle": site_subtitle,
+                "probe_targets": probe_targets,
+            }
+            for k, v in defaults.items():
+                self._conn.execute(
+                    "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
+                    (k, v),
+                )
+            self._conn.commit()
+
+    def _warm_buffers(self) -> None:
+        """Load recent 10-minute history from SQLite after process restart."""
+        cutoff = time.time() - 600.0
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT server_id, ts, cpu, load1, load5, load15,
+                       mem_used, mem_total, swap_used, swap_total,
+                       disk_used, disk_total, net_rx_speed, net_tx_speed,
+                       net_rx_total, net_tx_total, disk_read_speed, disk_write_speed,
+                       tcp_conns, udp_conns, processes, uptime
+                FROM metrics_history
+                WHERE ts >= ?
+                ORDER BY ts ASC
+                """,
+                (cutoff,),
+            ).fetchall()
+            for r in rows:
+                self._mem_metrics[r["server_id"]].append(dict(r))
+
+            lat_rows = self._conn.execute(
+                """
+                SELECT server_id, ts, target, rtt_ms, ok
+                FROM latency_history
+                WHERE ts >= ?
+                ORDER BY ts ASC
+                """,
+                (time.time() - 1800.0,),
+            ).fetchall()
+            for lr in lat_rows:
+                self._mem_latency[lr["server_id"]][lr["target"]].append(
+                    {"ts": lr["ts"], "rtt_ms": lr["rtt_ms"], "ok": bool(lr["ok"])}
+                )
+
+    def get_config(self) -> dict[str, Any]:
+        with self._lock:
+            rows = self._conn.execute("SELECT key, value FROM settings").fetchall()
+            cfg = {r["key"]: r["value"] for r in rows}
+            raw_targets = cfg.get("probe_targets", "")
+            return {
+                "site_title": cfg.get("site_title", "VPS Pulse"),
+                "site_subtitle": cfg.get("site_subtitle", "Orbital Fleet Telemetry"),
+                "probe_targets_raw": raw_targets,
+                "probe_targets": parse_probe_targets(raw_targets),
+            }
+
+    def update_config(self, payload: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            for key, field in (
+                ("site_title", "site_title"),
+                ("site_subtitle", "site_subtitle"),
+                ("probe_targets", "probe_targets"),
+            ):
+                if field in payload and isinstance(payload[field], str):
+                    val = payload[field].strip()
+                    if val:
+                        self._conn.execute(
+                            "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
+                            (key, val),
+                        )
+            self._conn.commit()
+        return self.get_config()
+
+    def ingest_report(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Store live server report, update ring buffers, and persist periodically."""
+        now = time.time()
+        server_id = str(payload.get("id") or payload.get("hostname") or "").strip()
+        if not server_id:
+            raise ValueError("Missing server id")
+
+        hostname = str(payload.get("hostname") or server_id).strip()
+        alias = str(payload.get("alias") or "").strip()
+        geo = payload.get("geo") or {}
+        system = payload.get("system") or {}
+        metrics = payload.get("metrics") or {}
+
+        with self._lock:
+            existing = self._conn.execute(
+                "SELECT id, name, custom_name, group_name, first_seen, country, country_code, region, city, isp, lat, lon, public_ipv4, public_ipv6 FROM servers WHERE id = ?",
+                (server_id,),
+            ).fetchone()
+
+            auto_name, auto_group = derive_auto_location(server_id, alias, hostname, geo)
+
+            country = str(geo.get("country") or (existing["country"] if existing else "") or "")
+            country_code = str(geo.get("country_code") or (existing["country_code"] if existing else "") or "").upper()
+            region = str(geo.get("region") or (existing["region"] if existing else "") or "")
+            city = str(geo.get("city") or (existing["city"] if existing else "") or "")
+            isp = str(geo.get("isp") or (existing["isp"] if existing else "") or "")
+            lat = float(geo["lat"]) if isinstance(geo.get("lat"), (int, float)) else float(existing["lat"] if existing else 0.0)
+            lon = float(geo["lon"]) if isinstance(geo.get("lon"), (int, float)) else float(existing["lon"] if existing else 0.0)
+            pub_v4 = str(geo.get("public_ipv4") or (existing["public_ipv4"] if existing else "") or "")
+            pub_v6 = str(geo.get("public_ipv6") or (existing["public_ipv6"] if existing else "") or "")
+
+            if existing:
+                custom_name = int(existing["custom_name"] or 0)
+                if custom_name == 1:
+                    name = existing["name"] or auto_name
+                    group_name = existing["group_name"] or auto_group
+                else:
+                    # Keep updating auto-detected location until user customizes it
+                    name = auto_name if (country_code or city) else (existing["name"] or auto_name)
+                    group_name = auto_group if (country_code or country) else (existing["group_name"] or auto_group)
+                first_seen = float(existing["first_seen"] or now)
+            else:
+                custom_name = 0
+                name = auto_name
+                group_name = auto_group
+                first_seen = now
+
+            latest_snapshot = {
+                "ts": now,
+                "cpu": float(metrics.get("cpu", 0.0)),
+                "load1": float(metrics.get("load1", 0.0)),
+                "load5": float(metrics.get("load5", 0.0)),
+                "load15": float(metrics.get("load15", 0.0)),
+                "mem_used": int(metrics.get("mem_used", 0)),
+                "mem_total": int(metrics.get("mem_total", system.get("mem_total", 0))),
+                "swap_used": int(metrics.get("swap_used", 0)),
+                "swap_total": int(metrics.get("swap_total", system.get("swap_total", 0))),
+                "disk_used": int(metrics.get("disk_used", 0)),
+                "disk_total": int(metrics.get("disk_total", system.get("disk_total", 0))),
+                "net_rx_speed": float(metrics.get("net_rx_speed", 0.0)),
+                "net_tx_speed": float(metrics.get("net_tx_speed", 0.0)),
+                "net_rx_total": int(metrics.get("net_rx_total", 0)),
+                "net_tx_total": int(metrics.get("net_tx_total", 0)),
+                "disk_read_speed": float(metrics.get("disk_read_speed", 0.0)),
+                "disk_write_speed": float(metrics.get("disk_write_speed", 0.0)),
+                "tcp_conns": int(metrics.get("tcp_conns", 0)),
+                "udp_conns": int(metrics.get("udp_conns", 0)),
+                "processes": int(metrics.get("processes", 0)),
+                "uptime": float(metrics.get("uptime", 0.0)),
+            }
+
+            if existing:
+                self._conn.execute(
+                    """
+                    UPDATE servers SET
+                        hostname = ?, alias = ?, name = ?, group_name = ?,
+                        country = ?, country_code = ?, region = ?, city = ?, isp = ?,
+                        lat = ?, lon = ?, public_ipv4 = ?, public_ipv6 = ?,
+                        os_name = ?, os_id = ?, kernel = ?, arch = ?,
+                        cpu_model = ?, cpu_cores = ?, mem_total = ?, swap_total = ?,
+                        disk_total = ?, agent_version = ?, last_seen = ?, latest_json = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        hostname,
+                        alias,
+                        name,
+                        group_name,
+                        country,
+                        country_code,
+                        region,
+                        city,
+                        isp,
+                        lat,
+                        lon,
+                        pub_v4,
+                        pub_v6,
+                        str(system.get("os_name") or ""),
+                        str(system.get("os_id") or ""),
+                        str(system.get("kernel") or ""),
+                        str(system.get("arch") or ""),
+                        str(system.get("cpu_model") or ""),
+                        int(system.get("cpu_cores") or 0),
+                        int(system.get("mem_total") or latest_snapshot["mem_total"]),
+                        int(system.get("swap_total") or latest_snapshot["swap_total"]),
+                        int(system.get("disk_total") or latest_snapshot["disk_total"]),
+                        str(system.get("agent_version") or "1.0.0"),
+                        now,
+                        json.dumps(latest_snapshot, separators=(",", ":")),
+                        server_id,
+                    ),
+                )
+            else:
+                self._conn.execute(
+                    """
+                    INSERT INTO servers (
+                        id, hostname, alias, name, custom_name, group_name, sort_order,
+                        country, country_code, region, city, isp, lat, lon,
+                        public_ipv4, public_ipv6, os_name, os_id, kernel, arch,
+                        cpu_model, cpu_cores, mem_total, swap_total, disk_total,
+                        agent_version, expiry, price, last_seen, first_seen, latest_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', ?, ?, ?)
+                    """,
+                    (
+                        server_id,
+                        hostname,
+                        alias,
+                        name,
+                        custom_name,
+                        group_name,
+                        country,
+                        country_code,
+                        region,
+                        city,
+                        isp,
+                        lat,
+                        lon,
+                        pub_v4,
+                        pub_v6,
+                        str(system.get("os_name") or ""),
+                        str(system.get("os_id") or ""),
+                        str(system.get("kernel") or ""),
+                        str(system.get("arch") or ""),
+                        str(system.get("cpu_model") or ""),
+                        int(system.get("cpu_cores") or 0),
+                        int(system.get("mem_total") or latest_snapshot["mem_total"]),
+                        int(system.get("swap_total") or latest_snapshot["swap_total"]),
+                        int(system.get("disk_total") or latest_snapshot["disk_total"]),
+                        str(system.get("agent_version") or "1.0.0"),
+                        now,
+                        first_seen,
+                        json.dumps(latest_snapshot, separators=(",", ":")),
+                    ),
+                )
+
+            # In-memory 2s buffer
+            self._mem_metrics[server_id].append({"server_id": server_id, **latest_snapshot})
+
+            # Persist metrics to SQLite at most every PERSIST_INTERVAL_SEC
+            last_p = self._last_persist_ts.get(server_id, 0.0)
+            if now - last_p >= PERSIST_INTERVAL_SEC:
+                self._last_persist_ts[server_id] = now
+                self._conn.execute(
+                    """
+                    INSERT INTO metrics_history (
+                        server_id, ts, cpu, load1, load5, load15,
+                        mem_used, mem_total, swap_used, swap_total,
+                        disk_used, disk_total, net_rx_speed, net_tx_speed,
+                        net_rx_total, net_tx_total, disk_read_speed, disk_write_speed,
+                        tcp_conns, udp_conns, processes, uptime
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        server_id,
+                        now,
+                        latest_snapshot["cpu"],
+                        latest_snapshot["load1"],
+                        latest_snapshot["load5"],
+                        latest_snapshot["load15"],
+                        latest_snapshot["mem_used"],
+                        latest_snapshot["mem_total"],
+                        latest_snapshot["swap_used"],
+                        latest_snapshot["swap_total"],
+                        latest_snapshot["disk_used"],
+                        latest_snapshot["disk_total"],
+                        latest_snapshot["net_rx_speed"],
+                        latest_snapshot["net_tx_speed"],
+                        latest_snapshot["net_rx_total"],
+                        latest_snapshot["net_tx_total"],
+                        latest_snapshot["disk_read_speed"],
+                        latest_snapshot["disk_write_speed"],
+                        latest_snapshot["tcp_conns"],
+                        latest_snapshot["udp_conns"],
+                        latest_snapshot["processes"],
+                        latest_snapshot["uptime"],
+                    ),
+                )
+
+            # Latency batch ingestion
+            latency_batch = payload.get("latency")
+            latency_ts = float(payload.get("latency_ts") or 0.0)
+            if isinstance(latency_batch, list) and latency_batch:
+                prev_lat_ts = self._last_latency_batch_ts.get(server_id, 0.0)
+                if latency_ts <= 0 or abs(latency_ts - prev_lat_ts) > 0.5:
+                    sample_ts = latency_ts if latency_ts > 0 else now
+                    self._last_latency_batch_ts[server_id] = latency_ts or now
+                    for item in latency_batch:
+                        target = str(item.get("target") or "").strip()
+                        if not target:
+                            continue
+                        ok = bool(item.get("ok", False))
+                        rtt_ms = float(item.get("rtt_ms") or 0.0)
+                        self._mem_latency[server_id][target].append(
+                            {"ts": sample_ts, "rtt_ms": round(rtt_ms, 2), "ok": ok}
+                        )
+                        self._conn.execute(
+                            "INSERT INTO latency_history (server_id, ts, target, rtt_ms, ok) VALUES (?, ?, ?, ?, ?)",
+                            (server_id, sample_ts, target, round(rtt_ms, 2), 1 if ok else 0),
+                        )
+
+            self._conn.commit()
+            self._maybe_record_fleet_bucket(now)
+            self._maybe_prune(now)
+
+            cfg = self.get_config()
+            return {"ok": True, "probe_targets": cfg["probe_targets"]}
+
+    def _maybe_record_fleet_bucket(self, now: float) -> None:
+        bucket = int(now // 2)
+        if bucket <= self._last_fleet_bucket:
+            return
+        self._last_fleet_bucket = bucket
+        rows = self._conn.execute("SELECT last_seen, latest_json FROM servers").fetchall()
+        total_rx = 0.0
+        total_tx = 0.0
+        online = 0
+        for r in rows:
+            if now - float(r["last_seen"] or 0.0) <= ONLINE_TIMEOUT_SEC:
+                online += 1
+                try:
+                    m = json.loads(r["latest_json"] or "{}")
+                except json.JSONDecodeError:
+                    m = {}
+                total_rx += float(m.get("net_rx_speed", 0.0))
+                total_tx += float(m.get("net_tx_speed", 0.0))
+        self._fleet_history.append(
+            {
+                "ts": bucket * 2,
+                "rx_speed": round(total_rx, 1),
+                "tx_speed": round(total_tx, 1),
+                "online": online,
+            }
+        )
+
+    def _maybe_prune(self, now: float) -> None:
+        if now - self._last_prune_ts < PRUNE_INTERVAL_SEC:
+            return
+        self._last_prune_ts = now
+        cutoff = now - RETENTION_SEC
+        self._conn.execute("DELETE FROM metrics_history WHERE ts < ?", (cutoff,))
+        self._conn.execute("DELETE FROM latency_history WHERE ts < ?", (cutoff,))
+        self._conn.commit()
+
+    def _build_server_dto(self, row: sqlite3.Row, now: float, targets_order: list[str]) -> dict[str, Any]:
+        sid = row["id"]
+        online = (now - float(row["last_seen"] or 0.0)) <= ONLINE_TIMEOUT_SEC
+        try:
+            latest = json.loads(row["latest_json"] or "{}")
+        except json.JSONDecodeError:
+            latest = {}
+
+        # Recent latency summary per target
+        lat_map = self._mem_latency.get(sid, {})
+        target_names = list(targets_order)
+        for k in lat_map.keys():
+            if k not in target_names:
+                target_names.append(k)
+
+        latency_summary: list[dict[str, Any]] = []
+        for tname in target_names:
+            dq = lat_map.get(tname)
+            samples = list(dq)[-20:] if dq else []
+            if not samples:
+                continue
+            ok_samples = [s["rtt_ms"] for s in samples if s["ok"]]
+            loss_pct = round(100.0 * (len(samples) - len(ok_samples)) / len(samples), 1)
+            latest_sample = samples[-1]
+            latency_summary.append(
+                {
+                    "target": tname,
+                    "current_ms": latest_sample["rtt_ms"] if latest_sample["ok"] else None,
+                    "ok": latest_sample["ok"],
+                    "avg_ms": round(sum(ok_samples) / len(ok_samples), 1) if ok_samples else None,
+                    "loss_pct": loss_pct,
+                    "samples": samples,
+                }
+            )
+
+        return {
+            "id": sid,
+            "hostname": row["hostname"],
+            "alias": row["alias"],
+            "name": row["name"] or sid,
+            "custom_name": bool(row["custom_name"]),
+            "group_name": row["group_name"] or "Default",
+            "sort_order": int(row["sort_order"] or 0),
+            "online": online,
+            "last_seen": row["last_seen"],
+            "first_seen": row["first_seen"],
+            "geo": {
+                "country": row["country"],
+                "country_code": row["country_code"],
+                "region": row["region"],
+                "city": row["city"],
+                "isp": row["isp"],
+                "lat": row["lat"],
+                "lon": row["lon"],
+                "public_ipv4": row["public_ipv4"],
+                "public_ipv6": row["public_ipv6"],
+            },
+            "system": {
+                "os_name": row["os_name"],
+                "os_id": row["os_id"],
+                "kernel": row["kernel"],
+                "arch": row["arch"],
+                "cpu_model": row["cpu_model"],
+                "cpu_cores": row["cpu_cores"],
+                "mem_total": row["mem_total"],
+                "swap_total": row["swap_total"],
+                "disk_total": row["disk_total"],
+                "agent_version": row["agent_version"],
+            },
+            "expiry": row["expiry"],
+            "price": row["price"],
+            "metrics": latest,
+            "latency": latency_summary,
+        }
+
+    def get_snapshot(self) -> dict[str, Any]:
+        now = time.time()
+        with self._lock:
+            cfg = self.get_config()
+            target_names = [t["name"] for t in cfg["probe_targets"]]
+            rows = self._conn.execute(
+                "SELECT * FROM servers ORDER BY sort_order ASC, name ASC, id ASC"
+            ).fetchall()
+            servers = [self._build_server_dto(r, now, target_names) for r in rows]
+            online_count = sum(1 for s in servers if s["online"])
+            self._maybe_record_fleet_bucket(now)
+            return {
+                "server_time": now,
+                "online_count": online_count,
+                "total_count": len(servers),
+                "fleet_history": list(self._fleet_history),
+                "servers": servers,
+            }
+
+    def get_server(self, server_id: str) -> dict[str, Any] | None:
+        now = time.time()
+        with self._lock:
+            cfg = self.get_config()
+            target_names = [t["name"] for t in cfg["probe_targets"]]
+            row = self._conn.execute("SELECT * FROM servers WHERE id = ?", (server_id,)).fetchone()
+            if not row:
+                return None
+            return self._build_server_dto(row, now, target_names)
+
+    def update_server_meta(self, server_id: str, payload: dict[str, Any]) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM servers WHERE id = ?", (server_id,)).fetchone()
+            if not row:
+                return None
+            name = str(payload.get("name", row["name"])).strip() or row["name"]
+            group_name = str(payload.get("group_name", row["group_name"])).strip() or "Default"
+            sort_order = int(payload.get("sort_order", row["sort_order"] or 0))
+            expiry = str(payload.get("expiry", row["expiry"] or "")).strip()
+            price = str(payload.get("price", row["price"] or "")).strip()
+            country_code = str(payload.get("country_code", row["country_code"] or "")).strip().upper()
+            city = str(payload.get("city", row["city"] or "")).strip()
+            custom_name = 1 if payload.get("custom_name", True) else 0
+
+            self._conn.execute(
+                """
+                UPDATE servers SET
+                    name = ?, custom_name = ?, group_name = ?, sort_order = ?,
+                    expiry = ?, price = ?, country_code = ?, city = ?
+                WHERE id = ?
+                """,
+                (name, custom_name, group_name, sort_order, expiry, price, country_code, city, server_id),
+            )
+            self._conn.commit()
+        return self.get_server(server_id)
+
+    def delete_server(self, server_id: str) -> bool:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM servers WHERE id = ?", (server_id,))
+            self._conn.execute("DELETE FROM metrics_history WHERE server_id = ?", (server_id,))
+            self._conn.execute("DELETE FROM latency_history WHERE server_id = ?", (server_id,))
+            self._conn.commit()
+            self._mem_metrics.pop(server_id, None)
+            self._mem_latency.pop(server_id, None)
+            self._last_persist_ts.pop(server_id, None)
+            return cur.rowcount > 0
+
+    def get_history(self, server_id: str, hours: float) -> dict[str, Any]:
+        hours = max(0.05, min(float(hours), 48.0))
+        now = time.time()
+        cutoff = now - hours * 3600.0
+
+        with self._lock:
+            srv = self._conn.execute("SELECT first_seen, last_seen FROM servers WHERE id = ?", (server_id,)).fetchone()
+            if not srv:
+                return {"resources": [], "latency": {}, "uptime_segments": [], "uptime_pct": 0.0}
+
+            if hours <= 0.2:
+                raw_metrics = [m for m in self._mem_metrics.get(server_id, []) if m["ts"] >= cutoff]
+                if not raw_metrics:
+                    rows = self._conn.execute(
+                        "SELECT * FROM metrics_history WHERE server_id = ? AND ts >= ? ORDER BY ts ASC",
+                        (server_id, cutoff),
+                    ).fetchall()
+                    raw_metrics = [dict(r) for r in rows]
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM metrics_history WHERE server_id = ? AND ts >= ? ORDER BY ts ASC",
+                    (server_id, cutoff),
+                ).fetchall()
+                raw_metrics = [dict(r) for r in rows]
+
+            resources = self._downsample_metrics(raw_metrics, max_points=180)
+
+            lat_rows = self._conn.execute(
+                "SELECT ts, target, rtt_ms, ok FROM latency_history WHERE server_id = ? AND ts >= ? ORDER BY ts ASC",
+                (server_id, cutoff),
+            ).fetchall()
+            lat_by_target: dict[str, list[dict[str, Any]]] = defaultdict(list)
+            for lr in lat_rows:
+                lat_by_target[lr["target"]].append(
+                    {"ts": lr["ts"], "rtt_ms": lr["rtt_ms"], "ok": bool(lr["ok"])}
+                )
+            for target, items in lat_by_target.items():
+                if len(items) > 220:
+                    step = len(items) / 220.0
+                    lat_by_target[target] = [items[int(i * step)] for i in range(220)]
+
+            # Uptime segments (48 blocks over active observation window)
+            first_seen = float(srv["first_seen"] or now)
+            win_start = max(cutoff, first_seen - 5.0)
+            seg_count = 48
+            span = max(now - win_start, 60.0)
+            seg_len = span / seg_count
+            segments: list[int] = []  # 1 = up, 0 = down
+            ts_list = [m["ts"] for m in raw_metrics]
+            for i in range(seg_count):
+                s0 = win_start + i * seg_len
+                s1 = s0 + seg_len
+                has_point = any(s0 <= t <= s1 for t in ts_list)
+                if not has_point and i == seg_count - 1 and (now - float(srv["last_seen"] or 0.0) <= ONLINE_TIMEOUT_SEC):
+                    has_point = True
+                segments.append(1 if has_point else 0)
+            up_segs = sum(segments)
+            uptime_pct = round(100.0 * up_segs / seg_count, 2) if seg_count else 100.0
+
+            return {
+                "resources": resources,
+                "latency": dict(lat_by_target),
+                "uptime_segments": segments,
+                "uptime_pct": uptime_pct,
+            }
+
+    @staticmethod
+    def _downsample_metrics(points: list[dict[str, Any]], max_points: int = 180) -> list[dict[str, Any]]:
+        if len(points) <= max_points:
+            return [
+                {
+                    "ts": p["ts"],
+                    "cpu": round(float(p["cpu"]), 2),
+                    "load1": round(float(p["load1"]), 2),
+                    "mem_used": int(p["mem_used"]),
+                    "mem_total": int(p["mem_total"]),
+                    "swap_used": int(p["swap_used"]),
+                    "swap_total": int(p["swap_total"]),
+                    "disk_used": int(p["disk_used"]),
+                    "disk_total": int(p["disk_total"]),
+                    "net_rx_speed": round(float(p["net_rx_speed"]), 1),
+                    "net_tx_speed": round(float(p["net_tx_speed"]), 1),
+                    "disk_read_speed": round(float(p["disk_read_speed"]), 1),
+                    "disk_write_speed": round(float(p["disk_write_speed"]), 1),
+                    "tcp_conns": int(p["tcp_conns"]),
+                    "udp_conns": int(p["udp_conns"]),
+                    "processes": int(p["processes"]),
+                }
+                for p in points
+            ]
+
+        bucket_size = len(points) / float(max_points)
+        out: list[dict[str, Any]] = []
+        for idx in range(max_points):
+            start = int(idx * bucket_size)
+            end = int((idx + 1) * bucket_size)
+            chunk = points[start:max(start + 1, end)]
+            n = len(chunk)
+            last = chunk[-1]
+            out.append(
+                {
+                    "ts": last["ts"],
+                    "cpu": round(sum(float(c["cpu"]) for c in chunk) / n, 2),
+                    "load1": round(sum(float(c["load1"]) for c in chunk) / n, 2),
+                    "mem_used": int(sum(int(c["mem_used"]) for c in chunk) / n),
+                    "mem_total": int(last["mem_total"]),
+                    "swap_used": int(sum(int(c["swap_used"]) for c in chunk) / n),
+                    "swap_total": int(last["swap_total"]),
+                    "disk_used": int(last["disk_used"]),
+                    "disk_total": int(last["disk_total"]),
+                    "net_rx_speed": round(sum(float(c["net_rx_speed"]) for c in chunk) / n, 1),
+                    "net_tx_speed": round(sum(float(c["net_tx_speed"]) for c in chunk) / n, 1),
+                    "disk_read_speed": round(sum(float(c["disk_read_speed"]) for c in chunk) / n, 1),
+                    "disk_write_speed": round(sum(float(c["disk_write_speed"]) for c in chunk) / n, 1),
+                    "tcp_conns": int(sum(int(c["tcp_conns"]) for c in chunk) / n),
+                    "udp_conns": int(sum(int(c["udp_conns"]) for c in chunk) / n),
+                    "processes": int(sum(int(c["processes"]) for c in chunk) / n),
+                }
+            )
+        return out

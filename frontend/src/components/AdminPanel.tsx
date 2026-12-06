@@ -1,0 +1,332 @@
+import React, { useEffect, useState } from 'react';
+import { ArrowLeft, Check, Copy, LogOut, Save, Shield, Trash2 } from 'lucide-react';
+import { LangMode, ServerNode, SiteConfig } from '../types';
+import { t } from '../utils/i18n';
+
+interface AdminPanelProps {
+  servers: ServerNode[];
+  config: SiteConfig;
+  lang: LangMode;
+  onConfigUpdated: (cfg: SiteConfig) => void;
+  onRefreshServers: () => void;
+  onBack: () => void;
+}
+
+const SESSION_KEY = 'vps_pulse_admin_token';
+
+export const AdminPanel: React.FC<AdminPanelProps> = ({
+  servers,
+  config,
+  lang,
+  onConfigUpdated,
+  onRefreshServers,
+  onBack,
+}) => {
+  const tr = t(lang);
+  const [token, setToken] = useState<string>(() => sessionStorage.getItem(SESSION_KEY) || '');
+  const [password, setPassword] = useState('');
+  const [authError, setAuthError] = useState('');
+  const [agentToken, setAgentToken] = useState('');
+  const [siteTitle, setSiteTitle] = useState(config.site_title);
+  const [siteSubtitle, setSiteSubtitle] = useState(config.site_subtitle);
+  const [probeTargets, setProbeTargets] = useState(config.probe_targets_raw);
+  const [notice, setNotice] = useState('');
+  const [copied, setCopied] = useState(false);
+
+  const [edits, setEdits] = useState<Record<string, { name: string; group_name: string; sort_order: number; expiry: string; price: string }>>({});
+
+  useEffect(() => {
+    const next: typeof edits = {};
+    for (const s of servers) {
+      next[s.id] = {
+        name: s.name,
+        group_name: s.group_name,
+        sort_order: s.sort_order,
+        expiry: s.expiry,
+        price: s.price,
+      };
+    }
+    setEdits(next);
+  }, [servers]);
+
+  useEffect(() => {
+    if (!token) return;
+    fetch('./api/admin/info', { headers: { Authorization: `Bearer ${token}` } })
+      .then((r) => {
+        if (r.status === 401) {
+          sessionStorage.removeItem(SESSION_KEY);
+          setToken('');
+          return null;
+        }
+        return r.json();
+      })
+      .then((data) => {
+        if (!data) return;
+        setAgentToken(data.agent_token || '');
+        setSiteTitle(data.site_title || '');
+        setSiteSubtitle(data.site_subtitle || '');
+        setProbeTargets(data.probe_targets_raw || '');
+      })
+      .catch(() => {});
+  }, [token]);
+
+  const handleLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthError('');
+    try {
+      const res = await fetch('./api/admin/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setAuthError(data.error || 'Login failed');
+        return;
+      }
+      sessionStorage.setItem(SESSION_KEY, data.token);
+      setToken(data.token);
+      setPassword('');
+    } catch {
+      setAuthError('Network error');
+    }
+  };
+
+  const handleLogout = async () => {
+    await fetch('./api/admin/logout', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+    }).catch(() => {});
+    sessionStorage.removeItem(SESSION_KEY);
+    setToken('');
+  };
+
+  const handleSaveConfig = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const res = await fetch('./api/admin/config', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({
+        site_title: siteTitle,
+        site_subtitle: siteSubtitle,
+        probe_targets: probeTargets,
+      }),
+    });
+    if (res.ok) {
+      const cfg = (await res.json()) as SiteConfig;
+      onConfigUpdated(cfg);
+      setNotice('Saved configuration');
+      setTimeout(() => setNotice(''), 2500);
+    }
+  };
+
+  const handleSaveNode = async (id: string) => {
+    const item = edits[id];
+    if (!item) return;
+    const res = await fetch('./api/admin/server', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ id, ...item, custom_name: true }),
+    });
+    if (res.ok) {
+      onRefreshServers();
+      setNotice(`Updated ${item.name}`);
+      setTimeout(() => setNotice(''), 2500);
+    }
+  };
+
+  const handleDeleteNode = async (id: string) => {
+    const res = await fetch(`./api/admin/server?id=${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (res.ok) {
+      onRefreshServers();
+      setNotice(`Removed ${id}`);
+      setTimeout(() => setNotice(''), 2500);
+    }
+  };
+
+  const baseUrl = window.location.href.split('#')[0].replace(/\/$/, '');
+  const installCmd = `curl -fsSL ${baseUrl}/install-agent.sh | sudo bash -s -- --server ${baseUrl} --token ${agentToken || '<AGENT_TOKEN>'} --id $(hostname)`;
+
+  return (
+    <div className="space-y-5 max-w-5xl mx-auto">
+      <div className="flex items-center justify-between">
+        <button
+          onClick={onBack}
+          className="inline-flex items-center gap-1.5 h-9 px-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:border-cyan-400/50 text-xs font-medium text-[var(--text-primary)] cursor-pointer"
+        >
+          <ArrowLeft className="w-3.5 h-3.5" />
+          {tr.backToFleet}
+        </button>
+
+        {token && (
+          <button
+            onClick={handleLogout}
+            className="inline-flex items-center gap-1.5 h-9 px-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:border-rose-400/50 text-xs text-rose-400 cursor-pointer"
+          >
+            <LogOut className="w-3.5 h-3.5" />
+            {tr.logoutBtn}
+          </button>
+        )}
+      </div>
+
+      {!token ? (
+        <form onSubmit={handleLogin} className="orbital-card rounded-2xl p-6 max-w-md mx-auto space-y-4">
+          <div className="flex items-center gap-2 text-base font-display font-semibold text-[var(--text-primary)]">
+            <Shield className="w-5 h-5 text-cyan-400" />
+            {tr.adminLoginTitle}
+          </div>
+          <input
+            type="password"
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+            placeholder={tr.adminPasswordPlaceholder}
+            className="w-full h-10 px-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-sm text-[var(--text-primary)] focus:outline-none focus:border-cyan-400"
+            autoFocus
+          />
+          {authError && <div className="text-xs text-rose-400">{authError}</div>}
+          <button
+            type="submit"
+            className="w-full h-10 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold text-sm cursor-pointer transition-colors"
+          >
+            {tr.loginBtn}
+          </button>
+        </form>
+      ) : (
+        <>
+          {notice && (
+            <div className="px-4 py-2 rounded-xl bg-emerald-500/15 border border-emerald-500/30 text-xs text-emerald-300">
+              {notice}
+            </div>
+          )}
+
+          {/* One-click Install Command */}
+          <div className="orbital-card rounded-2xl p-5 space-y-3">
+            <div className="flex items-center justify-between">
+              <h2 className="font-display font-semibold text-sm text-[var(--text-primary)]">{tr.installCmdTitle}</h2>
+              <button
+                onClick={() => {
+                  navigator.clipboard.writeText(installCmd);
+                  setCopied(true);
+                  setTimeout(() => setCopied(false), 2000);
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-cyan-500/15 border border-cyan-400/40 text-xs text-cyan-300 cursor-pointer"
+              >
+                {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                {copied ? tr.copied : tr.copyCmd}
+              </button>
+            </div>
+            <pre className="p-3 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-subtle)] text-xs font-mono-num text-[var(--text-secondary)] overflow-x-auto">
+              {installCmd}
+            </pre>
+          </div>
+
+          {/* Site & Probe Config */}
+          <form onSubmit={handleSaveConfig} className="orbital-card rounded-2xl p-5 space-y-4">
+            <h2 className="font-display font-semibold text-sm text-[var(--text-primary)]">{tr.siteConfig}</h2>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+              <label className="space-y-1">
+                <span className="text-[var(--text-muted)]">{tr.siteTitleLabel}</span>
+                <input
+                  value={siteTitle}
+                  onChange={(e) => setSiteTitle(e.target.value)}
+                  className="w-full h-9 px-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-primary)]"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-[var(--text-muted)]">{tr.siteSubtitleLabel}</span>
+                <input
+                  value={siteSubtitle}
+                  onChange={(e) => setSiteSubtitle(e.target.value)}
+                  className="w-full h-9 px-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-primary)]"
+                />
+              </label>
+              <label className="space-y-1 sm:col-span-2">
+                <span className="text-[var(--text-muted)]">{tr.probeTargetsLabel}</span>
+                <input
+                  value={probeTargets}
+                  onChange={(e) => setProbeTargets(e.target.value)}
+                  className="w-full h-9 px-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] font-mono-num text-[var(--text-primary)]"
+                />
+              </label>
+            </div>
+            <button
+              type="submit"
+              className="inline-flex items-center gap-1.5 px-4 h-9 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold text-xs cursor-pointer"
+            >
+              <Save className="w-3.5 h-3.5" />
+              {tr.saveConfig}
+            </button>
+          </form>
+
+          {/* Node Management */}
+          <div className="orbital-card rounded-2xl p-5 space-y-3">
+            <h2 className="font-display font-semibold text-sm text-[var(--text-primary)]">{tr.nodeManagement}</h2>
+            <div className="space-y-3">
+              {servers.map((s) => {
+                const ed = edits[s.id] || {
+                  name: s.name,
+                  group_name: s.group_name,
+                  sort_order: s.sort_order,
+                  expiry: s.expiry,
+                  price: s.price,
+                };
+                return (
+                  <div
+                    key={s.id}
+                    className="p-3 rounded-xl bg-[var(--bg-canvas)]/55 border border-[var(--border-subtle)] grid grid-cols-1 sm:grid-cols-6 gap-2 items-center text-xs"
+                  >
+                    <div className="font-mono-num text-[var(--text-muted)] truncate" title={s.id}>
+                      {s.id}
+                    </div>
+                    <input
+                      value={ed.name}
+                      onChange={(e) => setEdits({ ...edits, [s.id]: { ...ed, name: e.target.value } })}
+                      placeholder={tr.displayName}
+                      className="h-8 px-2.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-primary)]"
+                    />
+                    <input
+                      value={ed.group_name}
+                      onChange={(e) => setEdits({ ...edits, [s.id]: { ...ed, group_name: e.target.value } })}
+                      placeholder={tr.group}
+                      className="h-8 px-2.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-primary)]"
+                    />
+                    <input
+                      value={ed.expiry}
+                      onChange={(e) => setEdits({ ...edits, [s.id]: { ...ed, expiry: e.target.value } })}
+                      placeholder={tr.expiry}
+                      className="h-8 px-2.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-primary)]"
+                    />
+                    <input
+                      value={ed.price}
+                      onChange={(e) => setEdits({ ...edits, [s.id]: { ...ed, price: e.target.value } })}
+                      placeholder={tr.price}
+                      className="h-8 px-2.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-primary)]"
+                    />
+                    <div className="flex items-center justify-end gap-1.5">
+                      <button
+                        onClick={() => handleSaveNode(s.id)}
+                        className="px-2.5 h-8 rounded-lg bg-cyan-500/20 text-cyan-300 border border-cyan-400/40 cursor-pointer"
+                      >
+                        {tr.saveNode}
+                      </button>
+                      <button
+                        onClick={() => handleDeleteNode(s.id)}
+                        title={tr.deleteNode}
+                        className="px-2 h-8 rounded-lg bg-rose-500/15 text-rose-400 border border-rose-500/30 cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </>
+      )}
+    </div>
+  );
+};
