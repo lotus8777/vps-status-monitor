@@ -1,8 +1,13 @@
 import React, { useMemo, useState } from 'react';
-import { MapPin } from 'lucide-react';
-import { ServerNode, LangMode } from '../types';
-import { CountryFlag } from './Flags';
+import { geoGraticule10, geoNaturalEarth1, geoPath } from 'd3-geo';
+import { feature, mesh } from 'topojson-client';
+import type { Topology, GeometryCollection } from 'topojson-specification';
+import worldAtlas from 'world-atlas/countries-110m.json';
+import { Globe2, Crosshair, MapPin } from 'lucide-react';
+import { LangMode, ServerNode } from '../types';
+import { formatSpeed } from '../utils/format';
 import { t } from '../utils/i18n';
+import { CountryFlag } from './Flags';
 
 interface WorldMapProps {
   servers: ServerNode[];
@@ -12,38 +17,17 @@ interface WorldMapProps {
   lang: LangMode;
 }
 
-// Simplified stylized continent polygons in equirectangular projection (800x380)
-const CONTINENT_PATHS = [
-  // North America
-  'M 65 55 L 150 42 L 225 58 L 260 95 L 222 128 L 195 168 L 168 184 L 145 162 L 105 135 L 72 95 Z',
-  // Greenland
-  'M 255 24 L 308 18 L 322 48 L 278 60 Z',
-  // South America
-  'M 205 192 L 248 196 L 288 232 L 268 292 L 236 346 L 214 338 L 208 265 L 192 224 Z',
-  // Europe
-  'M 368 58 L 435 46 L 478 62 L 472 104 L 428 118 L 378 112 L 362 86 Z',
-  // UK
-  'M 358 72 L 370 70 L 372 88 L 358 90 Z',
-  // Africa
-  'M 374 128 L 452 124 L 496 168 L 486 244 L 448 302 L 414 294 L 395 225 L 366 178 Z',
-  // Asia
-  'M 476 48 L 620 42 L 726 68 L 712 125 L 672 158 L 620 184 L 566 178 L 520 164 L 484 134 Z',
-  // Japan
-  'M 702 104 L 724 94 L 728 124 L 708 134 Z',
-  // SE Asia / Indonesia
-  'M 622 198 L 688 198 L 705 222 L 636 222 Z',
-  // Australia
-  'M 642 246 L 726 242 L 738 298 L 682 316 L 636 292 Z',
-];
+const WIDTH = 800;
+const HEIGHT = 380;
 
-function project(lat: number, lon: number): { x: number; y: number } {
-  const clampedLat = Math.max(-75, Math.min(82, lat || 0));
-  const clampedLon = Math.max(-180, Math.min(180, lon || 0));
-  return {
-    x: ((clampedLon + 180) / 360) * 800,
-    y: ((90 - clampedLat) / 180) * 380,
-  };
-}
+const topology = worldAtlas as unknown as Topology<{
+  countries: GeometryCollection;
+  land: GeometryCollection;
+}>;
+
+const COUNTRIES_GEO = feature(topology, topology.objects.countries);
+const COUNTRY_BORDERS = mesh(topology, topology.objects.countries, (a, b) => a !== b);
+const GRATICULE = geoGraticule10();
 
 export const WorldMap: React.FC<WorldMapProps> = ({
   servers,
@@ -54,6 +38,7 @@ export const WorldMap: React.FC<WorldMapProps> = ({
 }) => {
   const tr = t(lang);
   const [hoveredId, setHoveredId] = useState<string | null>(null);
+  const [mapMode, setMapMode] = useState<'global' | 'focus'>('global');
 
   const regions = useMemo(() => {
     const map = new Map<string, { key: string; cc: string; label: string; count: number }>();
@@ -71,111 +56,227 @@ export const WorldMap: React.FC<WorldMapProps> = ({
     return Array.from(map.values());
   }, [servers]);
 
+  const geoServers = useMemo(
+    () =>
+      servers.filter(
+        (s) =>
+          Number.isFinite(s.geo.lat) &&
+          Number.isFinite(s.geo.lon) &&
+          (s.geo.lat !== 0 || s.geo.lon !== 0)
+      ),
+    [servers]
+  );
+
+  const { projection, pathGen } = useMemo(() => {
+    const proj = geoNaturalEarth1();
+    if (mapMode === 'focus' && geoServers.length > 0) {
+      const lons = geoServers.map((s) => s.geo.lon);
+      const lats = geoServers.map((s) => s.geo.lat);
+      const minLon = Math.min(...lons);
+      const maxLon = Math.max(...lons);
+      const minLat = Math.min(...lats);
+      const maxLat = Math.max(...lats);
+      const padLon = Math.max(14, (maxLon - minLon) * 0.28);
+      const padLat = Math.max(9, (maxLat - minLat) * 0.35);
+      const focusBox: GeoJSON.Feature<GeoJSON.Polygon> = {
+        type: 'Feature',
+        properties: {},
+        geometry: {
+          type: 'Polygon',
+          coordinates: [
+            [
+              [Math.max(-179, minLon - padLon), Math.max(-70, minLat - padLat)],
+              [Math.min(179, maxLon + padLon), Math.max(-70, minLat - padLat)],
+              [Math.min(179, maxLon + padLon), Math.min(80, maxLat + padLat)],
+              [Math.max(-179, minLon - padLon), Math.min(80, maxLat + padLat)],
+              [Math.max(-179, minLon - padLon), Math.max(-70, minLat - padLat)],
+            ],
+          ],
+        },
+      };
+      proj.fitExtent(
+        [
+          [16, 16],
+          [WIDTH - 16, HEIGHT - 16],
+        ],
+        focusBox
+      );
+    } else {
+      proj.fitExtent(
+        [
+          [8, 8],
+          [WIDTH - 8, HEIGHT - 8],
+        ],
+        { type: 'Sphere' }
+      );
+    }
+    return { projection: proj, pathGen: geoPath(proj) };
+  }, [mapMode, geoServers]);
+
   const points = useMemo(() => {
-    return servers
-      .filter((s) => Number.isFinite(s.geo.lat) && Number.isFinite(s.geo.lon) && (s.geo.lat !== 0 || s.geo.lon !== 0))
-      .map((s) => ({
-        server: s,
-        ...project(s.geo.lat, s.geo.lon),
-      }));
-  }, [servers]);
+    return geoServers
+      .map((s) => {
+        const coords = projection([s.geo.lon, s.geo.lat]);
+        if (!coords) return null;
+        return { server: s, x: coords[0], y: coords[1] };
+      })
+      .filter((p): p is { server: ServerNode; x: number; y: number } => p !== null);
+  }, [geoServers, projection]);
+
+  const spherePath = useMemo(() => pathGen({ type: 'Sphere' }) || '', [pathGen]);
+  const graticulePath = useMemo(() => pathGen(GRATICULE) || '', [pathGen]);
+  const countriesPath = useMemo(() => pathGen(COUNTRIES_GEO) || '', [pathGen]);
+  const bordersPath = useMemo(() => pathGen(COUNTRY_BORDERS) || '', [pathGen]);
+
+  const arcPaths = useMemo(() => {
+    if (points.length < 2) return [];
+    const anchor = points[0].server;
+    return points.slice(1).map((pt) => {
+      const line: GeoJSON.Feature<GeoJSON.LineString> = {
+        type: 'Feature',
+        properties: {},
+        geometry: {
+          type: 'LineString',
+          coordinates: [
+            [anchor.geo.lon, anchor.geo.lat],
+            [pt.server.geo.lon, pt.server.geo.lat],
+          ],
+        },
+      };
+      return { id: pt.server.id, d: pathGen(line) || '' };
+    });
+  }, [points, pathGen]);
 
   const hovered = points.find((p) => p.server.id === hoveredId);
 
   return (
     <div className="orbital-card rounded-2xl p-4 sm:p-5 flex flex-col justify-between h-full">
-      <div className="flex items-center justify-between gap-2 mb-2">
+      <div className="flex flex-wrap items-center justify-between gap-2 mb-2.5">
         <div className="flex items-center gap-2 text-xs font-medium text-[var(--text-secondary)]">
           <MapPin className="w-3.5 h-3.5 text-cyan-400" />
           <span>{tr.orbitalMap}</span>
+          <span className="text-[10px] font-mono-num text-[var(--text-muted)]">· {points.length} BEACONS</span>
         </div>
-        <span className="text-[11px] font-mono-num text-[var(--text-muted)]">
-          {points.length} GEO BEACONS
-        </span>
+
+        <div className="inline-flex items-center p-0.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 text-[11px]">
+          <button
+            type="button"
+            onClick={() => setMapMode('global')}
+            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md cursor-pointer transition-colors ${
+              mapMode === 'global'
+                ? 'bg-cyan-500/20 text-cyan-300 font-medium'
+                : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+            }`}
+          >
+            <Globe2 className="w-3 h-3" />
+            {tr.mapGlobal}
+          </button>
+          <button
+            type="button"
+            onClick={() => setMapMode('focus')}
+            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md cursor-pointer transition-colors ${
+              mapMode === 'focus'
+                ? 'bg-cyan-500/20 text-cyan-300 font-medium'
+                : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+            }`}
+          >
+            <Crosshair className="w-3 h-3" />
+            {tr.mapFocus}
+          </button>
+        </div>
       </div>
 
-      {/* Interactive SVG Coordinate Map */}
-      <div className="relative w-full aspect-[800/355] rounded-xl overflow-hidden bg-[var(--bg-canvas)]/55 border border-[var(--border-subtle)]">
-        <svg viewBox="0 0 800 380" className="w-full h-full select-none">
-          {/* Graticule lines */}
-          {[95, 190, 285].map((y) => (
-            <line key={`lat-${y}`} x1="0" y1={y} x2="800" y2={y} stroke="var(--grid-line)" strokeWidth="1" strokeDasharray="3 4" />
-          ))}
-          {[160, 320, 480, 640].map((x) => (
-            <line key={`lon-${x}`} x1={x} y1="0" x2={x} y2="380" stroke="var(--grid-line)" strokeWidth="1" strokeDasharray="3 4" />
-          ))}
+      {/* Natural Earth Vector World Map */}
+      <div className="relative w-full aspect-[800/380] rounded-xl overflow-hidden bg-[var(--bg-canvas)]/55 border border-[var(--border-subtle)]">
+        <svg viewBox={`0 0 ${WIDTH} ${HEIGHT}`} className="w-full h-full select-none">
+          <defs>
+            <clipPath id="orbital-map-clip">
+              <rect x="0" y="0" width={WIDTH} height={HEIGHT} />
+            </clipPath>
+          </defs>
 
-          {/* Continents */}
-          {CONTINENT_PATHS.map((d, i) => (
-            <path
-              key={i}
-              d={d}
-              fill="var(--map-land)"
-              stroke="var(--map-land-stroke)"
-              strokeWidth="1.2"
-              strokeLinejoin="round"
-            />
-          ))}
+          <g clipPath="url(#orbital-map-clip)">
+            {mapMode === 'global' && spherePath && (
+              <path d={spherePath} fill="none" stroke="var(--border-subtle)" strokeWidth="1" />
+            )}
+            <path d={graticulePath} fill="none" stroke="var(--grid-line)" strokeWidth="0.7" />
+            <path d={countriesPath} fill="var(--map-land)" stroke="none" />
+            <path d={bordersPath} fill="none" stroke="var(--map-land-stroke)" strokeWidth="0.7" strokeLinejoin="round" />
 
-          {/* Great-circle links from master/first online node to others */}
-          {points.length > 1 &&
-            points.slice(1).map((pt) => {
-              const p0 = points[0];
-              const mx = (p0.x + pt.x) / 2;
-              const my = Math.min(p0.y, pt.y) - 22;
+            {/* Geodesic arcs */}
+            {arcPaths.map((arc) => (
+              <path
+                key={arc.id}
+                d={arc.d}
+                fill="none"
+                stroke="rgba(34, 211, 238, 0.42)"
+                strokeWidth="1.35"
+                strokeDasharray="4 4"
+              />
+            ))}
+
+            {/* Node Beacons */}
+            {points.map(({ server, x, y }, idx) => {
+              const active = server.online;
+              const color = active ? '#10b981' : '#f43f5e';
+              const isHovered = hoveredId === server.id;
               return (
-                <path
-                  key={`arc-${pt.server.id}`}
-                  d={`M ${p0.x} ${p0.y} Q ${mx} ${my} ${pt.x} ${pt.y}`}
-                  fill="none"
-                  stroke="rgba(34, 211, 238, 0.25)"
-                  strokeWidth="1.2"
-                  strokeDasharray="4 4"
-                />
+                <g
+                  key={server.id}
+                  transform={`translate(${x}, ${y})`}
+                  className="cursor-pointer"
+                  onMouseEnter={() => setHoveredId(server.id)}
+                  onMouseLeave={() => setHoveredId((prev) => (prev === server.id ? null : prev))}
+                  onClick={() => onSelectServer(server.id)}
+                >
+                  <circle r={isHovered ? 14 : 10} fill={color} opacity="0.2" />
+                  {active && (
+                    <circle r="6" fill="none" stroke={color} strokeWidth="1.4" opacity="0.7">
+                      <animate attributeName="r" from="4" to="16" dur="2.2s" repeatCount="indefinite" />
+                      <animate attributeName="opacity" from="0.75" to="0" dur="2.2s" repeatCount="indefinite" />
+                    </circle>
+                  )}
+                  <circle r={isHovered ? 5.5 : 4.3} fill={color} stroke="#060913" strokeWidth="1.5" />
+                  {mapMode === 'focus' && (
+                    <text
+                      x={idx % 2 === 0 ? 9 : -9}
+                      y={idx % 2 === 0 ? -7 : 13}
+                      textAnchor={idx % 2 === 0 ? 'start' : 'end'}
+                      fill="var(--text-primary)"
+                      fontSize="10"
+                      fontWeight="600"
+                      fontFamily="JetBrains Mono, monospace"
+                      style={{ paintOrder: 'stroke', stroke: 'var(--bg-canvas)', strokeWidth: 3 }}
+                    >
+                      {server.geo.city || server.name}
+                    </text>
+                  )}
+                </g>
               );
             })}
-
-          {/* Node Beacons */}
-          {points.map(({ server, x, y }) => {
-            const active = server.online;
-            const color = active ? '#10b981' : '#f43f5e';
-            const isHovered = hoveredId === server.id;
-            return (
-              <g
-                key={server.id}
-                transform={`translate(${x}, ${y})`}
-                className="cursor-pointer"
-                onMouseEnter={() => setHoveredId(server.id)}
-                onMouseLeave={() => setHoveredId((prev) => (prev === server.id ? null : prev))}
-                onClick={() => onSelectServer(server.id)}
-              >
-                <circle r={isHovered ? 13 : 10} fill={color} opacity="0.18" />
-                {active && (
-                  <circle r="7" fill="none" stroke={color} strokeWidth="1.4" opacity="0.65">
-                    <animate attributeName="r" from="4" to="16" dur="2.2s" repeatCount="indefinite" />
-                    <animate attributeName="opacity" from="0.7" to="0" dur="2.2s" repeatCount="indefinite" />
-                  </circle>
-                )}
-                <circle r={isHovered ? 5.2 : 4.2} fill={color} stroke="#060913" strokeWidth="1.5" />
-              </g>
-            );
-          })}
+          </g>
         </svg>
 
         {hovered && (
           <div
-            className="pointer-events-none absolute z-10 px-2.5 py-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface-elevated)] shadow-lg text-xs"
+            className="pointer-events-none absolute z-10 px-3 py-2 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface-elevated)] shadow-xl text-xs min-w-[180px]"
             style={{
-              left: `${Math.min(72, Math.max(4, (hovered.x / 800) * 100))}%`,
-              top: `${Math.min(72, Math.max(6, (hovered.y / 380) * 100 - 16))}%`,
+              left: `${Math.min(68, Math.max(4, (hovered.x / WIDTH) * 100))}%`,
+              top: `${Math.min(66, Math.max(6, (hovered.y / HEIGHT) * 100 - 16))}%`,
             }}
           >
             <div className="flex items-center gap-1.5 font-semibold text-[var(--text-primary)]">
               <CountryFlag code={hovered.server.geo.country_code} className="w-4 h-3 rounded-[2px]" />
               <span>{hovered.server.name}</span>
+              <span className="text-[10px] font-mono-num text-[var(--text-muted)]">({hovered.server.alias})</span>
             </div>
-            <div className="font-mono-num text-[11px] text-[var(--text-muted)] mt-0.5">
-              CPU {hovered.server.metrics.cpu?.toFixed(1)}% · {hovered.server.geo.isp || hovered.server.geo.city}
+            {hovered.server.geo.public_ipv4 && (
+              <div className="font-mono-num text-[11px] text-cyan-300 mt-0.5">
+                {hovered.server.geo.public_ipv4}
+              </div>
+            )}
+            <div className="font-mono-num text-[10px] text-[var(--text-muted)] mt-0.5">
+              CPU {hovered.server.metrics.cpu?.toFixed(1)}% · ↓{formatSpeed(hovered.server.metrics.net_rx_speed || 0)}
             </div>
           </div>
         )}

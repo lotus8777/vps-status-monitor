@@ -63,6 +63,11 @@ export const ServerTable: React.FC<ServerTableProps> = ({ servers, settings, onO
                         <div className="text-[11px] font-mono-num text-[var(--text-muted)]">
                           {s.alias || s.hostname} · {s.system.cpu_cores || 1}C · {s.system.arch}
                         </div>
+                        {s.geo.public_ipv4 && (
+                          <div className="text-[10px] font-mono-num text-cyan-400/90 mt-0.5">
+                            {s.geo.public_ipv4}
+                          </div>
+                        )}
                       </div>
                     </div>
                   </td>
@@ -124,7 +129,7 @@ export const ServerTable: React.FC<ServerTableProps> = ({ servers, settings, onO
                         onOpenDetail(s.id, 'latency');
                       }}
                     >
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-col gap-0.5 min-w-[92px]">
                         {s.latency.slice(0, 4).map((lat) => {
                           const tone = latencyTone(lat.current_ms, lat.ok);
                           const cls =
@@ -134,12 +139,12 @@ export const ServerTable: React.FC<ServerTableProps> = ({ servers, settings, onO
                               ? 'text-amber-400'
                               : 'text-rose-400';
                           return (
-                            <span key={lat.target} className="inline-flex flex-col">
-                              <span className="text-[10px] text-[var(--text-muted)]">{lat.target}</span>
+                            <div key={lat.target} className="flex items-center justify-between gap-2 text-[10px]">
+                              <span className="text-[var(--text-muted)]">{lat.target}</span>
                               <span className={cls}>
-                                {lat.ok && lat.current_ms !== null ? `${Math.round(lat.current_ms)}` : '×'}
+                                {lat.ok && lat.current_ms !== null ? `${Math.round(lat.current_ms)} ms` : tr.timeout}
                               </span>
-                            </span>
+                            </div>
                           );
                         })}
                       </div>

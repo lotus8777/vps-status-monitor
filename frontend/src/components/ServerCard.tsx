@@ -1,5 +1,5 @@
-import React from 'react';
-import { ArrowDown, ArrowUp, Clock, Cpu, HardDrive, MemoryStick, Activity, Route } from 'lucide-react';
+import React, { useState } from 'react';
+import { ArrowDown, ArrowUp, Check, Clock, Copy, Cpu, Globe, HardDrive, MemoryStick, Activity, Route } from 'lucide-react';
 import { DisplaySettings, ServerNode } from '../types';
 import {
   formatBytes,
@@ -39,6 +39,7 @@ const MeterBar: React.FC<{ value: number; accent: string }> = ({ value, accent }
 
 export const ServerCard: React.FC<ServerCardProps> = ({ server, settings, onOpenDetail }) => {
   const tr = t(settings.lang);
+  const [copiedIp, setCopiedIp] = useState(false);
   const m = server.metrics;
   const memPct = pct(m.mem_used, m.mem_total || server.system.mem_total);
   const diskPct = pct(m.disk_used, m.disk_total || server.system.disk_total);
@@ -81,6 +82,33 @@ export const ServerCard: React.FC<ServerCardProps> = ({ server, settings, onOpen
               {server.system.arch || 'amd64'} · {server.alias || server.hostname}
             </span>
           </div>
+          {server.geo.public_ipv4 && (
+            <div className="flex items-center gap-1.5 mt-1.5">
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  navigator.clipboard.writeText(server.geo.public_ipv4);
+                  setCopiedIp(true);
+                  setTimeout(() => setCopiedIp(false), 1500);
+                }}
+                title="Copy IPv4"
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[var(--bg-canvas)]/60 hover:bg-[var(--bg-chip)] border border-[var(--border-subtle)] text-[11px] font-mono-num text-[var(--text-secondary)] cursor-pointer transition-colors"
+              >
+                <Globe className="w-3 h-3 text-cyan-400 shrink-0" />
+                <span>{server.geo.public_ipv4}</span>
+                {copiedIp ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-2.5 h-2.5 opacity-60" />}
+              </button>
+              {server.geo.public_ipv6 && (
+                <span
+                  title={server.geo.public_ipv6}
+                  className="px-1.5 py-0.5 rounded-md bg-emerald-500/10 border border-emerald-500/25 text-[10px] font-mono-num text-emerald-400"
+                >
+                  IPv6
+                </span>
+              )}
+            </div>
+          )}
         </div>
 
         <div className="flex flex-col items-end shrink-0 gap-1">
@@ -233,7 +261,7 @@ export const ServerCard: React.FC<ServerCardProps> = ({ server, settings, onOpen
             </span>
             <span className="font-mono-num opacity-75">TCP RTT</span>
           </div>
-          <div className="grid grid-cols-2 gap-x-2.5 gap-y-1.5">
+          <div className="flex flex-col gap-1.5">
             {server.latency.slice(0, 4).map((lat) => {
               const tone = latencyTone(lat.current_ms, lat.ok);
               const valCls =
@@ -243,17 +271,11 @@ export const ServerCard: React.FC<ServerCardProps> = ({ server, settings, onOpen
                   ? 'text-amber-400'
                   : 'text-rose-400';
               return (
-                <div key={lat.target} className="flex flex-col gap-0.5">
-                  <div className="flex items-center justify-between text-[10px] font-mono-num">
-                    <span className="text-[var(--text-secondary)] font-medium">{lat.target}</span>
-                    <span className={valCls}>
-                      {lat.ok && lat.current_ms !== null ? `${Math.round(lat.current_ms)}ms` : tr.timeout}
-                      {lat.loss_pct > 0 && <span className="text-rose-400 ml-1">{lat.loss_pct}%</span>}
-                    </span>
-                  </div>
-                  {settings.latencyStyle === 'blocks' && (
-                    <div className="flex items-center gap-[2px] h-1.5">
-                      {lat.samples.slice(-14).map((s, idx) => {
+                <div key={lat.target} className="flex items-center gap-2 text-[10px] font-mono-num">
+                  <span className="w-6 shrink-0 text-[var(--text-secondary)] font-semibold">{lat.target}</span>
+                  {settings.latencyStyle === 'blocks' ? (
+                    <div className="flex-1 flex items-center gap-[2px] h-2">
+                      {lat.samples.slice(-20).map((s, idx) => {
                         const st = latencyTone(s.rtt_ms, s.ok);
                         const bg =
                           st === 'good'
@@ -264,7 +286,13 @@ export const ServerCard: React.FC<ServerCardProps> = ({ server, settings, onOpen
                         return <span key={idx} className={`flex-1 h-full rounded-[1px] ${bg}`} />;
                       })}
                     </div>
+                  ) : (
+                    <div className="flex-1 border-b border-dashed border-[var(--border-subtle)]" />
                   )}
+                  <span className={`w-16 text-right shrink-0 ${valCls}`}>
+                    {lat.ok && lat.current_ms !== null ? `${Math.round(lat.current_ms)} ms` : tr.timeout}
+                    {lat.loss_pct > 0 && <span className="text-rose-400 ml-1">{lat.loss_pct}%</span>}
+                  </span>
                 </div>
               );
             })}

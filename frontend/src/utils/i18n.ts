@@ -104,6 +104,9 @@ export const dict = {
     transit: '上游路由 / ASN',
     sortOrder: '排序权重',
     clear: '清空',
+    mapGlobal: '全球',
+    mapFocus: '聚焦节点',
+    ipAddress: '公网 IP',
   },
   en: {
     liveStream: 'LIVE SSE',
@@ -208,6 +211,9 @@ export const dict = {
     transit: 'Transit / ASN',
     sortOrder: 'Order',
     clear: 'Clear',
+    mapGlobal: 'Global',
+    mapFocus: 'Focus',
+    ipAddress: 'Public IP',
   },
 } as const;
 

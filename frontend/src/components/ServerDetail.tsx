@@ -197,9 +197,9 @@ export const ServerDetail: React.FC<ServerDetailProps> = ({ server, initialTab, 
               </span>
             </div>
             <div className="py-2 flex justify-between gap-4">
-              <span className="text-[var(--text-muted)]">{tr.networkAddr}</span>
-              <span className="font-mono-num text-[var(--text-primary)] text-right">
-                {server.geo.public_ipv4 ? 'IPv4' : ''} {server.geo.public_ipv6 ? '· IPv6' : ''}
+              <span className="text-[var(--text-muted)]">{tr.ipAddress}</span>
+              <span className="font-mono-num text-cyan-300 text-right break-all">
+                {[server.geo.public_ipv4, server.geo.public_ipv6].filter(Boolean).join(' · ') || '—'}
               </span>
             </div>
             <div className="py-2 flex justify-between gap-4">
