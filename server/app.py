@@ -22,7 +22,7 @@ from server.db import TelemetryDB
 
 
 MAX_SSE_CLIENTS = 64
-SESSION_TTL_SEC = 24 * 3600.0
+SESSION_TTL_SEC = 30 * 60.0
 
 
 class SessionStore:
@@ -113,9 +113,14 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
             if self.command != "HEAD":
                 self.wfile.write(body)
 
-        def _send_json(self, status: int, data: Any) -> None:
+        def _send_json(
+            self,
+            status: int,
+            data: Any,
+            extra_headers: dict[str, str] | None = None,
+        ) -> None:
             raw = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-            self._send_bytes(status, raw, "application/json; charset=utf-8")
+            self._send_bytes(status, raw, "application/json; charset=utf-8", extra_headers)
 
         def _read_json(self, max_bytes: int = 1048576) -> dict[str, Any]:
             length_str = self.headers.get("Content-Length", "0")
@@ -137,8 +142,16 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                 return auth[7:].strip()
             return None
 
-        def _get_sso_user(self) -> dict[str, Any] | None:
-            if getattr(self, "_sso_checked", False):
+        def _has_sso_cookie(self) -> bool:
+            cookie = self.headers.get("Cookie", "")
+            return "orbital_sso=" in cookie
+
+        @staticmethod
+        def _expired_sso_cookie_header() -> str:
+            return "orbital_sso=; Path=/; Domain=.1x2y.uk; HttpOnly; Secure; SameSite=Lax; Max-Age=0"
+
+        def _get_sso_user(self, touch: bool = True, force_recheck: bool = False) -> dict[str, Any] | None:
+            if not force_recheck and getattr(self, "_sso_checked", False):
                 return self._sso_user
             self._sso_checked = True
             self._sso_user = None
@@ -148,9 +161,12 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
             cookie = self.headers.get("Cookie", "")
             if not cookie:
                 return None
+            target_url = verify_url
+            if not touch:
+                target_url += ("&" if "?" in verify_url else "?") + "touch=0"
             try:
                 req = urllib.request.Request(
-                    verify_url,
+                    target_url,
                     headers={"Cookie": cookie, "User-Agent": "vps-pulse/1.0"},
                 )
                 with urllib.request.urlopen(req, timeout=1.5) as resp:
@@ -165,10 +181,10 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
         def _sso_gate_enabled(self) -> bool:
             return bool(ctx.settings.auth_verify_url and ctx.settings.auth_public_url)
 
-        def _is_authed_viewer(self) -> bool:
+        def _is_authed_viewer(self, touch: bool = True) -> bool:
             if self._sso_gate_enabled():
-                return bool(self._get_sso_user())
-            return bool(self._get_sso_user()) or ctx.sessions.verify(self._bearer_token())
+                return bool(self._get_sso_user(touch=touch))
+            return bool(self._get_sso_user(touch=touch)) or ctx.sessions.verify(self._bearer_token())
 
         def _sso_login_url(self) -> str:
             host = (self.headers.get("Host") or "pulse.1x2y.uk").split(",")[0].strip()
@@ -182,15 +198,19 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
             self.send_response(HTTPStatus.FOUND)
             self.send_header("Location", location)
             self.send_header("Cache-Control", "no-store")
+            if self._has_sso_cookie() and not getattr(self, "_sso_user", None):
+                self.send_header("Set-Cookie", self._expired_sso_cookie_header())
             self.send_header("Content-Length", "0")
             self.end_headers()
 
-        def _require_viewer_api(self) -> bool:
-            if not self._sso_gate_enabled() or self._is_authed_viewer():
+        def _require_viewer_api(self, touch: bool = True) -> bool:
+            if not self._sso_gate_enabled() or self._is_authed_viewer(touch=touch):
                 return True
+            hdrs = {"Set-Cookie": self._expired_sso_cookie_header()} if self._has_sso_cookie() else None
             self._send_json(
                 HTTPStatus.UNAUTHORIZED,
                 {"error": "Sign in required", "login_url": self._sso_login_url()},
+                hdrs,
             )
             return False
 
@@ -248,12 +268,15 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                 return
 
             if path == "/api/me":
+                user = self._get_sso_user()
+                hdrs = {"Set-Cookie": self._expired_sso_cookie_header()} if (not user and self._has_sso_cookie()) else None
                 self._send_json(
                     HTTPStatus.OK,
                     {
-                        "user": self._get_sso_user(),
+                        "user": user,
                         "auth_url": ctx.settings.auth_public_url,
                     },
+                    hdrs,
                 )
                 return
 
@@ -270,7 +293,7 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                 return
 
             if path == "/api/servers":
-                if not self._require_viewer_api():
+                if not self._require_viewer_api(touch=False):
                     return
                 owner_u, inc_unowned = self._viewer_scope()
                 self._send_json(
@@ -451,6 +474,28 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                 self._send_json(HTTPStatus.OK, {"ok": True})
                 return
 
+            if path == "/api/logout":
+                ctx.sessions.revoke(self._bearer_token())
+                if self._has_sso_cookie() and ctx.settings.auth_verify_url:
+                    logout_url = ctx.settings.auth_verify_url.replace("/api/internal/verify", "/api/logout")
+                    if logout_url != ctx.settings.auth_verify_url:
+                        try:
+                            req = urllib.request.Request(
+                                logout_url,
+                                data=b"",
+                                method="POST",
+                                headers={
+                                    "Cookie": self.headers.get("Cookie", ""),
+                                    "User-Agent": "vps-pulse/1.0",
+                                },
+                            )
+                            urllib.request.urlopen(req, timeout=1.5).close()
+                        except Exception:
+                            pass
+                hdrs = {"Set-Cookie": self._expired_sso_cookie_header()} if self._has_sso_cookie() else None
+                self._send_json(HTTPStatus.OK, {"ok": True}, hdrs)
+                return
+
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
 
         def do_PUT(self) -> None:
@@ -537,7 +582,20 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                 self.end_headers()
 
                 last_ping = time.monotonic()
+                last_auth_check = last_ping
                 while True:
+                    now_mono = time.monotonic()
+                    if self._sso_gate_enabled() and (now_mono - last_auth_check >= 30.0):
+                        last_auth_check = now_mono
+                        if not self._get_sso_user(touch=False, force_recheck=True):
+                            exp_payload = json.dumps(
+                                {"login_url": self._sso_login_url()},
+                                ensure_ascii=False,
+                                separators=(",", ":"),
+                            )
+                            self.wfile.write(f"event: expired\ndata: {exp_payload}\n\n".encode("utf-8"))
+                            self.wfile.flush()
+                            break
                     snap = ctx.db.get_snapshot(
                         owner_username=owner_username,
                         include_unowned=include_unowned,
@@ -545,7 +603,6 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                     payload = json.dumps(snap, ensure_ascii=False, separators=(",", ":"))
                     msg = f"event: snapshot\ndata: {payload}\n\n".encode("utf-8")
                     self.wfile.write(msg)
-                    now_mono = time.monotonic()
                     if now_mono - last_ping >= 15.0:
                         self.wfile.write(b": ping\n\n")
                         last_ping = now_mono

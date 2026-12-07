@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { DisplaySettings, FleetSnapshot, ServerNode, SiteConfig, SortKey, SSOUser } from './types';
 import { t } from './utils/i18n';
 import { pct } from './utils/format';
@@ -75,6 +75,9 @@ export function App() {
   const [ssoUser, setSsoUser] = useState<SSOUser | null>(null);
   const [meLoaded, setMeLoaded] = useState(false);
   const [authUrl, setAuthUrl] = useState<string>('');
+  const authUrlRef = useRef('');
+  const redirectingRef = useRef(false);
+  const lastTouchRef = useRef(0);
 
   const [selectedRegion, setSelectedRegion] = useState('ALL');
   const [selectedGroup, setSelectedGroup] = useState('ALL');
@@ -119,9 +122,29 @@ export function App() {
     window.location.hash = hash;
   }, []);
 
+  const redirectToLogin = useCallback((loginUrl?: string) => {
+    if (redirectingRef.current) return;
+    redirectingRef.current = true;
+    if (loginUrl) {
+      window.location.href = loginUrl;
+      return;
+    }
+    const base = authUrlRef.current;
+    if (base) {
+      window.location.href = `${base}/#/login?return_to=${encodeURIComponent(window.location.href)}`;
+      return;
+    }
+    window.location.reload();
+  }, []);
+
   const fetchSnapshot = useCallback(async () => {
     try {
       const res = await fetch('./api/servers');
+      if (res.status === 401) {
+        const body = await res.json().catch(() => ({}));
+        redirectToLogin(body?.login_url);
+        return;
+      }
       if (res.ok) {
         const data = (await res.json()) as FleetSnapshot;
         setSnapshot(data);
@@ -129,12 +152,19 @@ export function App() {
     } catch {
       // ignore
     }
-  }, []);
+  }, [redirectToLogin]);
 
   // Load config & initial snapshot + SSE stream with polling fallback
   useEffect(() => {
     fetch('./api/config')
-      .then((r) => (r.ok ? r.json() : null))
+      .then(async (r) => {
+        if (r.status === 401) {
+          const body = await r.json().catch(() => ({}));
+          redirectToLogin(body?.login_url);
+          return null;
+        }
+        return r.ok ? r.json() : null;
+      })
       .then((cfg) => {
         if (cfg) {
           setConfig(cfg);
@@ -148,7 +178,9 @@ export function App() {
       .then((data) => {
         if (data) {
           setSsoUser(data.user || null);
-          setAuthUrl(data.auth_url || '');
+          const aurl = data.auth_url || '';
+          setAuthUrl(aurl);
+          authUrlRef.current = aurl;
         }
       })
       .catch(() => {})
@@ -176,6 +208,18 @@ export function App() {
           // ignore
         }
       });
+      es.addEventListener('expired', (ev: MessageEvent) => {
+        let loginUrl: string | undefined;
+        try {
+          const data = JSON.parse(ev.data);
+          loginUrl = data?.login_url;
+        } catch {
+          // ignore
+        }
+        es?.close();
+        if (pollTimer !== null) window.clearInterval(pollTimer);
+        redirectToLogin(loginUrl);
+      });
       es.onerror = () => {
         setStreamState('reconnecting');
         startPolling();
@@ -188,7 +232,41 @@ export function App() {
       es?.close();
       if (pollTimer !== null) window.clearInterval(pollTimer);
     };
-  }, [fetchSnapshot]);
+  }, [fetchSnapshot, redirectToLogin]);
+
+  // Sliding 30m idle session refresh ONLY on real user interaction
+  useEffect(() => {
+    const touchSession = () => {
+      const now = Date.now();
+      if (now - lastTouchRef.current < 60_000) return;
+      lastTouchRef.current = now;
+      fetch('./api/me')
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data) => {
+          if (!data) return;
+          if (!data.user && data.auth_url) {
+            redirectToLogin(`${data.auth_url}/#/login?return_to=${encodeURIComponent(window.location.href)}`);
+          } else if (data.user) {
+            setSsoUser(data.user);
+          }
+        })
+        .catch(() => {});
+    };
+    window.addEventListener('pointerdown', touchSession, { passive: true });
+    window.addEventListener('keydown', touchSession);
+    window.addEventListener('hashchange', touchSession);
+    return () => {
+      window.removeEventListener('pointerdown', touchSession);
+      window.removeEventListener('keydown', touchSession);
+      window.removeEventListener('hashchange', touchSession);
+    };
+  }, [redirectToLogin]);
+
+  const handleLogout = useCallback(async () => {
+    await fetch('./api/logout', { method: 'POST' }).catch(() => {});
+    const targetAuth = authUrlRef.current || authUrl || 'https://auth.1x2y.uk';
+    window.location.href = `${targetAuth}/#/login?return_to=${encodeURIComponent(window.location.origin + '/')}`;
+  }, [authUrl]);
 
   const groups = useMemo(() => {
     const counts = new Map<string, number>();
@@ -283,6 +361,7 @@ export function App() {
     <div className="min-h-screen flex flex-col">
       <Header
         config={config}
+        activeView={route.view}
         onlineCount={snapshot.online_count}
         totalCount={snapshot.total_count}
         streamState={streamState}
@@ -292,6 +371,7 @@ export function App() {
         onUpdateSettings={updateSettings}
         onOpenSettings={() => setSettingsOpen(true)}
         onNavigate={navigate}
+        onLogout={handleLogout}
       />
 
       <main className="flex-1 w-full max-w-[1380px] mx-auto px-4 sm:px-6 py-6">
@@ -370,8 +450,15 @@ export function App() {
         )}
       </main>
 
-      <footer className="py-5 text-center text-xs text-[var(--text-muted)] border-t border-[var(--border-subtle)] mt-8">
-        <span>VPS Pulse · Orbital Fleet Telemetry · Self-Hosted Monitor</span>
+      <footer className="amd-footer py-4 mt-8">
+        <div className="max-w-[1380px] mx-auto px-4 sm:px-6 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="flex items-center gap-2 font-display font-semibold text-white">
+            <span>1X2Y</span>
+            <span className="opacity-40">·</span>
+            <span className="font-normal text-[#a7aeb8]">{config.site_title} · {config.site_subtitle}</span>
+          </div>
+          <span className="font-mono-num text-[11px] text-[#a7aeb8]">AMD TELEMETRY SYSTEM · 30M IDLE SSO</span>
+        </div>
       </footer>
 
       <SettingsDrawer

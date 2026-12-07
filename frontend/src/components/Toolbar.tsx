@@ -98,9 +98,9 @@ export const Toolbar: React.FC<ToolbarProps> = ({
             <button
               onClick={() => onViewChange('cards')}
               title={tr.cardsView}
-              className={`inline-flex items-center gap-1 px-2.5 h-8 rounded-lg text-xs cursor-pointer transition-colors ${
+              className={`inline-flex items-center gap-1 px-2.5 h-8 text-xs cursor-pointer transition-colors ${
                 viewMode === 'cards'
-                  ? 'bg-cyan-500/20 text-cyan-300 font-medium'
+                  ? 'bg-[#00c2de] text-[#001e24] font-bold'
                   : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
               }`}
             >
@@ -110,9 +110,9 @@ export const Toolbar: React.FC<ToolbarProps> = ({
             <button
               onClick={() => onViewChange('table')}
               title={tr.tableView}
-              className={`inline-flex items-center gap-1 px-2.5 h-8 rounded-lg text-xs cursor-pointer transition-colors ${
+              className={`inline-flex items-center gap-1 px-2.5 h-8 text-xs cursor-pointer transition-colors ${
                 viewMode === 'table'
-                  ? 'bg-cyan-500/20 text-cyan-300 font-medium'
+                  ? 'bg-[#00c2de] text-[#001e24] font-bold'
                   : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
               }`}
             >
@@ -130,9 +130,9 @@ export const Toolbar: React.FC<ToolbarProps> = ({
             <button
               key={g.name}
               onClick={() => onSelectGroup(g.name)}
-              className={`px-3 py-1 rounded-full text-xs border cursor-pointer transition-colors ${
+              className={`px-3 py-1 text-xs border cursor-pointer transition-colors ${
                 selectedGroup === g.name
-                  ? 'bg-cyan-500/15 border-cyan-400/50 text-cyan-300 font-medium'
+                  ? 'bg-[#00c2de]/15 border-[#00c2de] text-[#00c2de] font-semibold'
                   : 'bg-[var(--bg-surface)] border-[var(--border-subtle)] text-[var(--text-secondary)] hover:border-[var(--border-strong)]'
               }`}
             >

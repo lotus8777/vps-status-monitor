@@ -97,14 +97,14 @@ export const HeroOverview: React.FC<HeroOverviewProps> = ({
       {/* Left KPI & Aggregate Sparkline */}
       <div className={`${showMap ? 'lg:col-span-6' : ''} grid grid-cols-1 sm:grid-cols-2 gap-4`}>
         {/* Card 1: Fleet Online & Avg */}
-        <div className="orbital-card rounded-2xl p-4 sm:p-5 flex flex-col justify-between">
+        <div className="orbital-card border-t-2 border-t-[#00c2de] p-4 sm:p-5 flex flex-col justify-between">
           <div className="flex items-center justify-between">
             <span className="text-xs font-medium text-[var(--text-secondary)] flex items-center gap-1.5">
-              <Server className="w-3.5 h-3.5 text-emerald-400" />
+              <Server className="w-3.5 h-3.5 text-[#00c2de]" />
               {tr.onlineFleet}
             </span>
-            <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-mono-num bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
-              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+            <span className="inline-flex items-center gap-1.5 px-2 py-0.5 text-[11px] font-mono-num bg-emerald-500/10 text-emerald-400 border border-emerald-500/25">
+              <span className="amd-dot w-1.5 h-1.5 bg-emerald-400 animate-pulse" />
               NOMINAL
             </span>
           </div>
@@ -122,20 +122,20 @@ export const HeroOverview: React.FC<HeroOverviewProps> = ({
         </div>
 
         {/* Card 2: Peak Node (switchable) */}
-        <div className="orbital-card rounded-2xl p-4 sm:p-5 flex flex-col justify-between">
+        <div className="orbital-card border-t-2 border-t-[#c1a968] p-4 sm:p-5 flex flex-col justify-between">
           <div className="flex items-center justify-between gap-2">
             <span className="text-xs font-medium text-[var(--text-secondary)] flex items-center gap-1.5">
-              <Cpu className="w-3.5 h-3.5 text-amber-400" />
+              <Cpu className="w-3.5 h-3.5 text-[#c1a968]" />
               {tr.peakNode}
             </span>
-            <div className="flex items-center gap-1 bg-[var(--bg-chip)] p-0.5 rounded-lg border border-[var(--border-subtle)]">
+            <div className="flex items-center gap-1 bg-[var(--bg-chip)] p-0.5 border border-[var(--border-subtle)]">
               {(['cpu', 'memory', 'net'] as TopStatMode[]).map((m) => (
                 <button
                   key={m}
                   onClick={() => onChangeTopStat(m)}
-                  className={`px-1.5 py-0.5 rounded text-[10px] font-mono-num uppercase cursor-pointer transition-colors ${
+                  className={`px-1.5 py-0.5 text-[10px] font-mono-num uppercase cursor-pointer transition-colors ${
                     topStat === m
-                      ? 'bg-cyan-500/20 text-cyan-300'
+                      ? 'bg-[#c1a968] text-[#130f05] font-bold'
                       : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
                   }`}
                 >

@@ -53,12 +53,12 @@ export const ServerCard: React.FC<ServerCardProps> = ({ server, settings, onOpen
       onClick={() => onOpenDetail(server.id, 'resources')}
       className="orbital-card orbital-card-hover rounded-2xl p-4 flex flex-col justify-between gap-3.5 cursor-pointer relative overflow-hidden"
     >
-      {/* Top Status Glow Bar */}
+      {/* Top Status Bar */}
       <div
         className={`absolute top-0 inset-x-0 h-[2px] ${
           server.online
-            ? 'bg-gradient-to-r from-emerald-400/80 via-cyan-400/80 to-indigo-400/80'
-            : 'bg-gradient-to-r from-rose-500/80 to-rose-700/80'
+            ? 'bg-gradient-to-r from-[#00c2de] via-[#00c2de] to-[#c1a968]'
+            : 'bg-gradient-to-r from-[#ed1c24] to-rose-700'
         }`}
       />
 
@@ -119,7 +119,7 @@ export const ServerCard: React.FC<ServerCardProps> = ({ server, settings, onOpen
                 : 'text-rose-400 bg-rose-500/10 border-rose-500/25'
             }`}
           >
-            <span className={`w-1.5 h-1.5 rounded-full ${server.online ? 'bg-emerald-400' : 'bg-rose-400'}`} />
+            <span className={`amd-dot w-1.5 h-1.5 ${server.online ? 'bg-emerald-400' : 'bg-rose-400'}`} />
             {server.online ? tr.online : tr.offline}
           </span>
           <span className="text-[11px] font-mono-num text-[var(--text-muted)] inline-flex items-center gap-1">
